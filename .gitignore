@@ -1,0 +1,8 @@
+# Dati: mai nel repository (dati personali e di Aset / Smart Metering)
+*.csv
+*.parquet
+*.7z
+*.xlsx
+*.docx
+*.duckdb
+data/
