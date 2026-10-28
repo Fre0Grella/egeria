@@ -1,0 +1,63 @@
+[project]
+name = "egeria"
+version = "0.1.0"
+description = "Hidden-leak detection from remotely read water meter readings"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "polars>=1.30",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.130",
+    "import-linter>=2.3",
+    "pyright>=1.1.400",
+    "pytest>=8.4",
+    "ruff>=0.12",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes
+    "I",       # isort
+    "B",       # bugbear
+    "UP",      # pyupgrade
+    "SIM",     # simplify
+    "N",       # naming
+    "RUF",
+]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+pythonVersion = "3.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-m", "not real_data", "--strict-markers"]
+markers = [
+    "real_data: needs the private readings on the local machine; never runs in CI",
+]
+
+# Layers, from top to bottom: a module may import only from layers below it.
+[tool.importlinter]
+root_package = "egeria"
+
+[[tool.importlinter.contracts]]
+name = "Layered architecture"
+type = "layers"
+layers = [
+    "egeria.app",
+    "egeria.eval | egeria.adapters",
+    "egeria.core",
+]
