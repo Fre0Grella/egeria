@@ -36,6 +36,9 @@ leaks, each explained by a chart, so that a phone call can replace the letter.
 ## 2. Constraints
 
 - **Data in:** one file a day over FTPS from Smart Metering; no API, no database access.
+- **Time:** timestamps are Italian local time (Europe/Rome, with daylight saving time), confirmed by
+  Smart Metering on 2026-10-29. Days last 23 or 25 hours at the clock changes, and the 02:00–03:00 hour
+  repeats in October.
 - **Infrastructure:** Egeria runs on Marco's own infrastructure (a VPS), not at Aset or Smart Metering.
 - **Privacy:** readings and labels never enter the repository or CI. Personal data (names, addresses,
   phones) is removed before any processing; thesis output shows pseudonymised meter ids only.
@@ -119,8 +122,8 @@ version, publish to the alarm page.
 
 ## 7. Deployment
 
-- **Now:** Marco's PC. Data in `tesi/risorse` outside the repository; MLflow local (SQLite), never on the
-  VPS.
+- **Now:** Marco's PC. Data in the gitignored `data/` folder (`data/raw/` originals, `data/readings/`
+  monthly Parquet); MLflow local (SQLite), never on the VPS.
 - **Product (2027):** a VPS with Docker Compose (database, app serving the built UI, daily job on a
   timer), Caddy for HTTPS, images from GitHub Container Registry, nightly backups of the database and the
   raw files to separate storage.
@@ -180,7 +183,6 @@ version, publish to the alarm page.
 | Historical data has no arrival times | Best-to-worst delay band; record arrival times in production |
 | Survivorship bias: only meters active on 2026-09-30 | Declare it as a limitation |
 | Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
-| Time zone and daylight saving time not documented | Ask Smart Metering; until then assume Italian local time and state it |
 | Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
 
 ## 12. Glossary

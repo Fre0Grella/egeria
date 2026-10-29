@@ -29,9 +29,10 @@ All five checks run in CI on every PR and must pass.
 
 ## Data rules
 
-- Data never enters the repository or CI. It lives in `../risorse/` (Parquet in `../risorse/parquet/`).
+- Data never enters the repository or CI. It lives in the gitignored `data/` folder: originals in
+  `data/raw/`, monthly readings as Parquet in `data/readings/`.
 - Never open, print or log the raw Aset letters spreadsheet: it holds names, addresses and phones. Read
-  only its column names, and work on the pseudonymised `letters.parquet`.
+  only its column names, and work on the pseudonymised `data/letters.parquet`.
 - Thesis output (figures, tables, text) shows pseudonymised meter ids only.
 
 ## Tests
