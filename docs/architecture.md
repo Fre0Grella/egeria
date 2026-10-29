@@ -165,6 +165,9 @@ version, publish to the alarm page.
 | 2026-10-28 | Pseudonymisation in thesis output only; personal columns dropped before any processing | Meter ids alone are needed to work; names, addresses, phones are not | Pseudonymise at ingestion |
 | 2026-10-28 | English for code and technical docs; Italian or bilingual for anything technicians use | Standard for code; technicians work in Italian | Single language |
 | 2026-10-28 | Documentation: this arc42 file plus per-module design docs | One overview plus detail where it matters, without one file per decision | ADRs |
+| 2026-10-29 | dataframely for data-frame schemas | Polars-native, clean under pyright strict with typed frames, `filter` reports violations per rule; schemas convert to Pydantic and SQLAlchemy for the product | Pandera (needed `type: ignore` under strict) |
+| 2026-10-29 | Loaders are faithful: they validate structure and count value anomalies, never correct them | Correction rules belong to the consumption series and must be visible in one place | Cleaning at load time |
+| 2026-10-29 | Canonical readings keep what a value refers to (`measured_at`) apart from how it arrived (`midnight_slot` L1–L4, `transmitted_at`) | The daily file may carry each midnight up to nine times as L1–L4; the extraction already merged them | One row per reading type and day |
 
 ## 10. Quality requirements
 
@@ -182,6 +185,7 @@ version, publish to the alarm page.
 | The Aset leak list arrives late or with weak start dates | Start evaluation with the letters; ask how leak starts are reconstructed (possible circularity with threshold rules) |
 | Historical data has no arrival times | Best-to-worst delay band; record arrival times in production |
 | Survivorship bias: only meters active on 2026-09-30 | Declare it as a limitation |
+| Unknown whether the daily file carries L1–L4 copies or only Smart Metering's filled L1; the extraction holds 5,818 conflicting duplicate midnights | Canonical schema supports both; ask Smart Metering; duplicate rules in `design/consumption.md` |
 | Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
 | Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
 

@@ -5,7 +5,9 @@ description = "Hidden-leak detection from remotely read water meter readings"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "dataframely>=3.1",
     "polars>=1.30",
+    "tzdata>=2025.2 ; sys_platform == 'win32'",
 ]
 
 [dependency-groups]
@@ -36,6 +38,10 @@ select = [
     "N",       # naming
     "RUF",
 ]
+
+[tool.ruff.lint.pep8-naming]
+# dataframely rules receive the schema class.
+classmethod-decorators = ["dataframely.rule"]
 
 [tool.pyright]
 include = ["src", "tests"]
