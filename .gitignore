@@ -1,4 +1,4 @@
-# Dati: mai nel repository (dati personali e di Aset / Smart Metering)
+# Data: never in the repository (personal data and Aset / Smart Metering data)
 *.csv
 *.parquet
 *.7z
@@ -21,3 +21,6 @@ mlruns/
 mlartifacts/
 __marimo__/
 .env
+
+# IDE
+.vscode/
