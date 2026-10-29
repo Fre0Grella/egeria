@@ -1,0 +1,210 @@
+# Egeria architecture
+
+This document follows [arc42](https://arc42.org), trimmed to what the project needs. It stays at the
+overview level; each main module has a design doc in [`design/`](design/) with the detail. System-level
+decisions live only in the [decision log](#9-decision-log).
+
+## 1. Introduction and goals
+
+Egeria detects hidden water leaks and anomalous consumption from the remotely read water meters of
+Aset (Fano and Mondolfo, about 18,000 meters). It is both a master's thesis (University of Bologna,
+supervisor prof. Maltoni) and a product meant to run every day for Aset.
+
+Today a technician filters fixed-threshold alarms from Smart Metering by hand, about 2 hours a day, and
+Aset sends registered letters to customers. Egeria aims to give the technician a short list of likely
+leaks, each explained by a chart, so that a phone call can replace the letter.
+
+**Top goals**
+
+| Priority | Goal |
+| --- | --- |
+| 1 | A statistical baseline (rolling band) measured against the current manual process, results by 2026-11-30 |
+| 2 | Never miss an anomaly that the manual process finds today, then cut false alarms |
+| 3 | Every alarm explained by a chart of consumption against the normal band, and a one-line reason |
+| 4 | A product that technicians prefer over the Smart Metering portal: fast, chart-centric, pleasant |
+
+**Stakeholders**
+
+| Who | Expects |
+| --- | --- |
+| Marco Galeri (author, developer) | A thesis with sound, reproducible results; a product worth selling |
+| Prof. Maltoni (supervisor) | A simple model measured honestly before anything advanced |
+| Aset technicians | Few, well-ranked alarms; charts they can zoom into; Italian UI |
+| Aset management | ~20 alarms a day, ~30 minutes of checks instead of 2 hours |
+| Smart Metering (data supplier) | No change to their infrastructure |
+
+## 2. Constraints
+
+- **Data in:** one file a day over FTPS from Smart Metering; no API, no database access.
+- **Time:** timestamps are Italian local time (Europe/Rome, with daylight saving time), confirmed by
+  Smart Metering on 2026-10-29. Days last 23 or 25 hours at the clock changes, and the 02:00–03:00 hour
+  repeats in October.
+- **Infrastructure:** Egeria runs on Marco's own infrastructure (a VPS), not at Aset or Smart Metering.
+- **Privacy:** readings and labels never enter the repository or CI. Personal data (names, addresses,
+  phones) is removed before any processing; thesis output shows pseudonymised meter ids only.
+- **Thesis:** no continual learning; chronological 2/3 – 1/3 validation; baseline before advanced models.
+- **Team:** one developer, with Claude writing much of the code; every change is reviewed in a PR.
+- **Language:** code, commits and technical docs in English; everything technicians see in Italian or
+  bilingual (it/en).
+
+## 3. Context
+
+```mermaid
+flowchart LR
+  SM[Smart Metering<br/>telemetry platform] -->|daily file, FTPS| EG[Egeria]
+  ASET[Aset<br/>leak list, letters] -->|labels, one-off exports| EG
+  EG -->|alarms, charts| TECH[Aset technicians]
+  TECH -->|verification outcomes| EG
+  EG -->|results, figures| THESIS[Thesis]
+```
+
+| Neighbour | Exchanges |
+| --- | --- |
+| Smart Metering | Historical extraction (Jan 2023 – Sep 2026, Parquet locally); later a daily FTPS file |
+| Aset | Leak list (start, letter date, end), letters sent to customers; later verification outcomes |
+| Technicians | See ranked alarms and meter charts; record what they found |
+
+## 4. Solution strategy
+
+- **Functional core, imperative shell.** The domain logic (consumption series, detectors, alarms) is a
+  set of pure functions on Polars data frames. Reading and writing files, databases and the web live in
+  thin adapters at the edge. The same core serves the thesis backtest and the daily product job.
+- **Baseline first.** A rolling band per meter and reading type, with the regulation's "double rule" as
+  the reference to beat. Advanced models only where the baseline is measurably weak.
+- **Point-in-time correctness.** Every computation takes an `as_of` date and sees only data known by
+  then; a property test guards it. Results are reported as a band from best case (complete data the next
+  day) to worst case (3-day data delay).
+- **Codes, not sentences.** The core emits reason codes and parameters; the UI translates them.
+- **Generic domain names.** "Measurement point", "series", "alarm", "verification", so that a possible
+  network-leak module (districts instead of meters) fits without a rewrite. No plugin machinery until
+  a second module exists.
+- **One instance per client.** The same image for every client; only configuration and data adapters
+  change.
+
+## 5. Building blocks
+
+```mermaid
+flowchart TB
+  subgraph egeria
+    APP[app<br/>CLI, daily job, web API]
+    EVAL[eval<br/>backtest, metrics]
+    ADP[adapters<br/>Parquet, FTPS, database]
+    CORE[core<br/>series, detectors, alarms]
+  end
+  APP --> EVAL
+  APP --> ADP
+  APP --> CORE
+  EVAL --> CORE
+  ADP --> CORE
+  UI[web UI<br/>SvelteKit] -->|HTTP, OpenAPI| APP
+```
+
+| Block | Responsibility | Design doc |
+| --- | --- | --- |
+| `core` | Consumption series, detectors, alarms, severity, reason codes. Pure, typed, no I/O | `design/consumption.md`, `design/detector.md` |
+| `adapters` | Load and validate external data into core types (data contracts at the boundary) | — |
+| `eval` | Backtest replay, event matching, metrics | `design/evaluation.md` |
+| `app` | Wiring and entry points: backtest runs, daily job, web API | later |
+| web UI | Alarm list, meter charts, search; separate SvelteKit project | later |
+
+Layer rule: a block imports only from blocks below it (`app` → `eval | adapters` → `core`), and `eval`
+and `adapters` do not import each other. import-linter enforces it in CI.
+
+## 6. Runtime
+
+**Thesis backtest (now).** `app` loads the historical Parquet through `adapters`, replays each day with
+`as_of` and a configured data delay, runs a detector from `core`, scores alarms against the labels with
+`eval`, and logs parameters and metrics to a local MLflow.
+
+**Daily job (product, later).** Every morning: fetch the FTPS file, archive it untouched, load it with
+its arrival time, update the series, run the detector, store the alarms shown with their source and model
+version, publish to the alarm page.
+
+## 7. Deployment
+
+- **Now:** Marco's PC. Data in the gitignored `data/` folder (`data/raw/` originals, `data/readings/`
+  monthly Parquet); MLflow local (SQLite), never on the VPS.
+- **Product (2027):** a VPS with Docker Compose (database, app serving the built UI, daily job on a
+  timer), Caddy for HTTPS, images from GitHub Container Registry, nightly backups of the database and the
+  raw files to separate storage.
+
+## 8. Cross-cutting concepts
+
+- **Typing.** pyright strict; data contracts on every data frame that crosses a boundary; Pydantic for
+  configuration and API payloads; TypeScript types generated from the OpenAPI schema.
+- **Testing.** Light TDD: test first for bugs and ambiguous data rules, otherwise tests in the same PR.
+  Synthetic series with known answers for detector mechanics; property tests (no lookahead, meter
+  independence, idempotent ingest, conservation of consumption); `real_data` tests run only locally.
+- **Privacy.** See section 2. The letters file is stripped of personal columns by a script that never
+  prints its content.
+- **Internationalisation.** Reason codes in the core; Italian and English texts in the UI only.
+- **Reproducibility.** Every backtest run records its configuration, data hash and git commit.
+
+## 9. Decision log
+
+| Date | Decision | Why | Alternatives rejected |
+| --- | --- | --- | --- |
+| 2026-10-12 | Statistical rolling band (μ ± kσ, 60 days) as the baseline; no continual learning | Supervisor: moderate data, risk of overfitting; measure simple first | Advanced models from the start |
+| 2026-10-12 | Chronological 2/3 tune – 1/3 test split | Prevent seeing the future | Random split |
+| 2026-10-19 | Historical data as monthly Parquet (zstd) queried with DuckDB | 181 MB CSV → 10.5 MB, queries from ~1.5 s to ≤ 0.03 s | Native DuckDB file, CSV |
+| 2026-10-28 | Product from the start, but the model and its metrics first; product as a thin skeleton | The thesis deadline drives; the product has none | Research-only code; product in parallel |
+| 2026-10-28 | One Python package with enforced layers (import-linter) | Real boundaries with little configuration; moving to a uv workspace later is cheap | uv workspace (still needs import-linter, more config); unconstrained modules |
+| 2026-10-28 | Polars in the core, DuckDB for exploration | Typed, testable functions; the band with alarm-day exclusion is recursive per meter, not a plain SQL window | DuckDB SQL everywhere; pandas |
+| 2026-10-28 | uv, src layout, ruff, pyright strict, pytest | Common modern toolchain; strong typing wanted | mypy, ty |
+| 2026-10-28 | marimo notebooks in the repository | Plain `.py` files, readable diffs, reproducible execution | Jupyter; scripts only |
+| 2026-10-28 | Thesis LaTeX in `thesis/` in the same repository | Generated figures and tables flow straight into the text | Separate repository; Overleaf |
+| 2026-10-28 | MLflow for experiment tracking, local only | Run comparison UI, artifacts per run, model registry later; Marco is the only user | Run folders; MLflow on the VPS |
+| 2026-10-28 | Issue → branch → PR → squash-merge; GitHub milestones | Every change reviewed and traceable | Direct commits to main |
+| 2026-10-28 | Light TDD, synthetic and property tests, data contracts | Catch silent numeric errors without strict TDD's accumulation effect | Strict TDD; minimal tests |
+| 2026-10-28 | Database choice postponed, leaning PostgreSQL; raw FTPS files archived untouched | Main purpose is keeping readings and technician labels for future training; DuckLake 1.0 judged too young | DuckLake; DuckDB + Parquet in production |
+| 2026-10-28 | Log alarms shown with source (Smart Metering, Egeria) and model version; full scores are recomputed, not stored | Labels from technicians are biased by what they see; the baseline is deterministic | Storing every daily score |
+| 2026-10-28 | Backtest results reported as a band from 1-day to 3-day data delay | The history has no arrival times | A single optimistic figure |
+| 2026-10-28 | New meters active from day zero with a population profile, shrinking to their own band; flagged in the UI | Immediate coverage of new meters | No alarms for the first 60 days |
+| 2026-10-28 | Web stack: FastAPI + SvelteKit (TypeScript, shadcn-svelte, TanStack Query, ECharts); filters in the URL | Fast, chart-centric, pleasant UI; Marco chose Svelte to learn it, as the UI has no deadline | FastAPI + HTMX; React; Vue |
+| 2026-10-28 | One instance per client; only configuration and adapters differ | Data isolation, simple operation | Multi-tenant |
+| 2026-10-28 | Pseudonymisation in thesis output only; personal columns dropped before any processing | Meter ids alone are needed to work; names, addresses, phones are not | Pseudonymise at ingestion |
+| 2026-10-28 | English for code and technical docs; Italian or bilingual for anything technicians use | Standard for code; technicians work in Italian | Single language |
+| 2026-10-28 | Documentation: this arc42 file plus per-module design docs | One overview plus detail where it matters, without one file per decision | ADRs |
+
+## 10. Quality requirements
+
+| Quality | Scenario |
+| --- | --- |
+| Correctness | Changing data after day D never changes alarms up to D (property test) |
+| Reproducibility | Re-running a logged backtest configuration on the same data gives the same metrics |
+| Explainability | Every alarm has a reason code and a chart with the band |
+| Performance (product) | A meter chart and a filtered alarm list load in well under a second |
+
+## 11. Risks and technical debt
+
+| Risk | Mitigation |
+| --- | --- |
+| The Aset leak list arrives late or with weak start dates | Start evaluation with the letters; ask how leak starts are reconstructed (possible circularity with threshold rules) |
+| Historical data has no arrival times | Best-to-worst delay band; record arrival times in production |
+| Survivorship bias: only meters active on 2026-09-30 | Declare it as a limitation |
+| Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
+| Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
+
+## 12. Glossary
+
+| Italian (Aset, technicians) | English (code) | Meaning |
+| --- | --- | --- |
+| matricola | `meter_id` | Meter identifier; text, some are alphanumeric |
+| seriale | `device_serial` | Serial of the remote-reading transmitter |
+| tipologia | `reading_type` | One of the four reading kinds below |
+| lettura attuale (L0) | `current_reading` | Index at transmission time, ~1.5–2 a day |
+| lettura storica L1 | `midnight_reading` | Index at midnight, one a day |
+| lettura intervallo (Li) | `night_interval` | Litres consumed between 02:00 and 05:00 |
+| portata minima (Lmin) | `min_flow` | Minimum flow (l/h) over a 24–48 h window |
+| consumo | `consumption` | Difference between two indices |
+| punto di misura | `measurement_point` | Generic monitored point: a meter now, possibly a district later |
+| fascia | `band` | Normal range μ ± kσ |
+| allarme | `alarm` | A day outside the band, with severity and reason |
+| gravità | `severity` | Distance from the band edge |
+| motivo | `reason_code` | Structured cause of an alarm |
+| verifica | `verification` | A technician's check of an alarm and its outcome |
+| perdita occulta | `hidden_leak` | Leak in a buried or non-visible part of the customer's plant |
+| lettera | `letter` | Notice sent by Aset for anomalous consumption |
+| regola del doppio | `double_rule` | Regulation threshold: ≥ 2× the same period's average in the two previous years |
+| profilo generico | `generic_profile` | Population profile used while a meter has little history |
+| perdita di rete | `network_leak` | Leak in the distribution network (possible future module) |

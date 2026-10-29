@@ -1,7 +1,15 @@
 # Egeria
 
-Modulo di rilevamento delle anomalie di consumo (perdite occulte) sulle
-letture dei contatori d'acqua teleletti di Aset. Progetto di tesi
-magistrale, Università di Bologna.
+Hidden-leak and anomalous-consumption detection on Aset's remotely read
+water meters. Master's thesis project, University of Bologna, and product.
 
-Stato: in fase di impostazione (architettura e processo da definire).
+- Architecture and decisions: [docs/architecture.md](docs/architecture.md)
+- Module design docs: [docs/design/](docs/design/)
+- Working rules: [CLAUDE.md](CLAUDE.md)
+
+```sh
+uv sync
+uv run pytest
+```
+
+The readings are private and never stored in this repository.
