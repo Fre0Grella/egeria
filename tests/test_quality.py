@@ -8,15 +8,13 @@ from egeria.core.readings import TIME_ZONE, Readings
 
 def readings(rows: list[tuple[str, str, datetime, float]]) -> pl.LazyFrame:
     return pl.LazyFrame(
-        [(m, "S", t, at, v, None, None) for m, t, at, v in rows],
+        [(m, "S", t, at, v) for m, t, at, v in rows],
         schema={
             "meter_id": pl.String,
             "device_serial": pl.String,
             "reading_type": pl.String,
             "measured_at": pl.Datetime("us", TIME_ZONE),
             "value": pl.Float64,
-            "midnight_slot": pl.String,
-            "transmitted_at": pl.Datetime("us", TIME_ZONE),
         },
         orient="row",
     )
@@ -56,11 +54,3 @@ def test_counts_negatives_overflows_and_duplicates() -> None:
             "conflicting_keys": 0,
         },
     ]
-
-
-def test_slot_is_only_allowed_on_midnight_readings() -> None:
-    frame = readings([("A", "current_reading", datetime(2026, 9, 1, 8), 1.0)]).with_columns(
-        pl.col("measured_at").dt.replace_time_zone(TIME_ZONE),
-        midnight_slot=pl.lit("L1"),
-    )
-    assert not Readings.is_valid(frame, cast=True)

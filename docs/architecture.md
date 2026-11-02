@@ -36,6 +36,10 @@ leaks, each explained by a chart, so that a phone call can replace the letter.
 ## 2. Constraints
 
 - **Data in:** one file a day over FTPS from Smart Metering; no API, no database access.
+- **Delivery:** a midnight reading is an ordinary reading taken at midnight and resent with later
+  packets. Smart Metering reports (2026-11-02) usually 70% or more of midnight readings on the first
+  day, with large variance (weather among the causes), and about 95% within 3 days as agreed with
+  Aset; the share may change as meters are still being added.
 - **Time:** timestamps are Italian local time (Europe/Rome, with daylight saving time), confirmed by
   Smart Metering on 2026-10-29. Days last 23 or 25 hours at the clock changes, and the 02:00–03:00 hour
   repeats in October.
@@ -167,7 +171,7 @@ version, publish to the alarm page.
 | 2026-10-28 | Documentation: this arc42 file plus per-module design docs | One overview plus detail where it matters, without one file per decision | ADRs |
 | 2026-10-29 | dataframely for data-frame schemas | Polars-native, clean under pyright strict with typed frames, `filter` reports violations per rule; schemas convert to Pydantic and SQLAlchemy for the product | Pandera (needed `type: ignore` under strict) |
 | 2026-10-29 | Loaders are faithful: they validate structure and count value anomalies, never correct them | Correction rules belong to the consumption series and must be visible in one place | Cleaning at load time |
-| 2026-10-29 | Canonical readings keep what a value refers to (`measured_at`) apart from how it arrived (`midnight_slot` L1–L4, `transmitted_at`) | The daily file may carry each midnight up to nine times as L1–L4; the extraction already merged them | One row per reading type and day |
+| 2026-11-02 | Canonical readings: one row per reading as received (`meter_id`, `device_serial`, `reading_type`, `measured_at`, `value`); copies of the same midnight are merged in the consumption series into one value per day, with a conflict flag and the time it first became available | A midnight reading is an ordinary reading resent with later packets; the daily file is expected to carry only the measurement time, no slot (L2–L4) or send time | Slot and send-time columns (`midnight_slot`, `transmitted_at`), dropped as the daily file will not provide them |
 
 ## 10. Quality requirements
 
@@ -183,9 +187,10 @@ version, publish to the alarm page.
 | Risk | Mitigation |
 | --- | --- |
 | The Aset leak list arrives late or with weak start dates | Start evaluation with the letters; ask how leak starts are reconstructed (possible circularity with threshold rules) |
-| Historical data has no arrival times | Best-to-worst delay band; record arrival times in production |
+| Historical data has no arrival times | Best case plus a delay inferred from transmission times, checked against the reported 70% / 95% delivery; record arrival times in production |
 | Survivorship bias: only meters active on 2026-09-30 | Declare it as a limitation |
-| Unknown whether the daily file carries L1–L4 copies or only Smart Metering's filled L1; the extraction holds 5,818 conflicting duplicate midnights | Canonical schema supports both; ask Smart Metering; duplicate rules in `design/consumption.md` |
+| Daily file format not specified by Smart Metering (L1–L4 copies or filled L1 unknown) | Canonical schema supports both; treat the first real daily file as the specification and write its adapter from it |
+| 5,818 conflicting duplicate midnights in the extraction; Smart Metering thinks they are installation or archiving errors to exclude (not yet confirmed) | Exclusion rule in `design/consumption.md`, pending confirmation |
 | Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
 | Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
 

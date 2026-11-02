@@ -49,9 +49,6 @@ def test_maps_columns_and_types_to_canonical(tmp_path: Path) -> None:
         "min_flow",
     ]
     assert df["value"].to_list() == [100.123, 12.0, 100.2, 0.0]
-    assert df["midnight_slot"].null_count() == 4
-    # Only readings sent with the packet know their transmission time.
-    assert df["transmitted_at"].is_null().to_list() == [True, True, False, False]
 
 
 def test_timestamps_are_rome_local_time(tmp_path: Path) -> None:

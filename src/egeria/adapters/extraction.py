@@ -2,8 +2,6 @@
 
 The files keep the supplier's columns and values unchanged. Timestamps are Italian local time
 without an offset; the repeated hour at the October clock change is read as its first occurrence.
-Smart Metering fills each day's L1 from the L2-L4 copies of later packets, so the slot that
-carried a midnight index is unknown here.
 """
 
 from datetime import date, datetime, time, timedelta
@@ -60,8 +58,6 @@ def load_readings(root: Path, start: date, end: date) -> dy.LazyFrame[Readings]:
     measured_at = pl.col("DATA").dt.replace_time_zone(
         TIME_ZONE, ambiguous="earliest", non_existent="raise"
     )
-    # Current readings and minimum flow are measured when the packet is sent.
-    sent_with_packet = pl.col("TIPOLOGIA").is_in(["LETTURA ATTUALE", "PORTATA MINIMA"])
     canonical = raw.select(
         meter_id=pl.col("MATRICOLA"),
         device_serial=pl.col("SERIALE"),
@@ -70,7 +66,5 @@ def load_readings(root: Path, start: date, end: date) -> dy.LazyFrame[Readings]:
         ),
         measured_at=measured_at,
         value=pl.col("VALORE"),
-        midnight_slot=pl.lit(None, dtype=pl.String),
-        transmitted_at=pl.when(sent_with_packet).then(measured_at),
     )
     return Readings.validate(canonical, cast=True)
