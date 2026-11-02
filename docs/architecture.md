@@ -35,7 +35,8 @@ leaks, each explained by a chart, so that a phone call can replace the letter.
 
 ## 2. Constraints
 
-- **Data in:** one file a day over FTPS from Smart Metering; no API, no database access.
+- **Data in:** one file a day over FTPS from Smart Metering, with current, midnight, night interval
+  and minimum flow readings (confirmed 2026-11-02); no API, no database access.
 - **Delivery:** a midnight reading is an ordinary reading taken at midnight and resent with later
   packets. Smart Metering reports (2026-11-02) usually 70% or more of midnight readings on the first
   day, with large variance (weather among the causes), and about 95% within 3 days as agreed with
