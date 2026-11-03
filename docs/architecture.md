@@ -182,6 +182,7 @@ version, publish to the alarm page.
 | Reproducibility | Re-running a logged backtest configuration on the same data gives the same metrics |
 | Explainability | Every alarm has a reason code and a chart with the band |
 | Performance (product) | A meter chart and a filtered alarm list load in well under a second |
+| Timeliness (product) | The day's alarms are ready by 07:30, before the technicians' shift starts |
 
 ## 11. Risks and technical debt
 

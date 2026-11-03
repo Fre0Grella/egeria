@@ -139,7 +139,6 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | --- | --- |
 | Clip negative consumption to zero | Breaks conservation: the next day absorbs the difference twice |
 | Drop gap days instead of spreading | Loses the volume consumed during a gap, which may be exactly a leak |
-| Linear interpolation of the index | Same as spreading evenly; spreading states it in consumption terms |
 | Drop every conflicting midnight | Loses ~5,800 days when the current readings show which copy is right |
 | Choose the copy that matches the previous day | Wrong exactly when the spurious copy is the previous day's value, the most common pattern |
 | Cap daily consumption | Non-domestic meters would be truncated; meter class is not in the data yet |
@@ -166,4 +165,4 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | Question | Who |
 | --- | --- |
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
-| At what time is the daily file published? | Smart Metering (open point #11) |
+| At what time is the daily file published? Egeria needs it early enough to finish before 07:30 (see `../architecture.md`, quality requirements) | Smart Metering (open point #11) |
