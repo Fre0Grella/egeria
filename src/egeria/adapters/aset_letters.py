@@ -16,7 +16,9 @@ from openpyxl import load_workbook
 LETTERS_SHEET = "Dati"
 LEAK_REPORTS_SHEET = "Dati senza duplicati"
 
-# Source column -> canonical column. Everything else in the sheets is dropped.
+# Source column -> canonical column. Everything else in the sheets is dropped, including the
+# unnamed first column (the date as a number, for sorting), Giorno/Mese/Anno (derived from Data) and
+# the empty "richiesta perdita occulta" and "Ottenuto rimborso" columns.
 LETTER_COLUMNS = {
     "Data": "sent_on",
     "Codice fornitura": "supply_code",
