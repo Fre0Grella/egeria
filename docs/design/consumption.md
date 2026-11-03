@@ -35,7 +35,7 @@ Measured on the extraction of 2026-10-15 (78.9 M readings, 18,212 meters with mi
 | Index decreases with the same serial | 21,500; median 1 litre (the resolution), 90th percentile 10 l, 99th 120 l; 69 above 1 m³ |
 | Daily consumption, one-day steps | median 235 l, 99th percentile 4.8 m³, 99.99th 40 m³; 175 days above 100 m³ |
 | Negative midnight values | 4,408; median −0.02 m³, 1st percentile −10.3 m³ |
-| Conflicting midnight copies | 5,793 keys; present in Smart Metering's own CSV files, absent from its database |
+| Conflicting midnight copies | 5,793 keys; present in Smart Metering's own CSV files. Cause (Smart Metering, 2026-11-03): occasional manipulation errors in the handheld/concentrator software; in their database most copies of such a midnight are right and one is spurious. Current readings are not affected |
 | Li ≥ 32,768 / 20,000–32,767 / 9,000–19,999 litres | 39 / 12 / 32 |
 | Lmin, consecutive readings in a day where the later is higher | 21,735 of 11.25 M pairs (0.2%) |
 | Hours between consecutive current readings | median 10.1; 1st percentile 3 minutes; 99th 69.5 h; 374 k intervals under 10 minutes |
@@ -75,9 +75,12 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 1. **Negative values are rejected** (`NEGATIVE`). Smart Metering attributes them to overflow or
    transmission errors.
 2. **Copies are merged.** Readings with the same meter and midnight collapse into one row; `copies`
-   counts them. Copies with different values reject the whole midnight (`CONFLICTING_COPY`): the day
-   becomes a gap. Pending Smart Metering's explanation; the test below must hold whatever the daily
-   file's redundancy (every copy resent, or only after a failure).
+   counts them. When copies disagree, the right one is chosen against the **current readings**, which
+   Smart Metering confirms are clean: the midnight index must lie between the last current reading
+   before midnight and the first one after it (within the 10-litre tolerance). The other copies are
+   rejected (`CONFLICTING_COPY`). If no copy, or more than one, fits, or there is no current reading on
+   both sides within a day, the whole midnight is rejected and the day becomes a gap. The test below
+   must hold whatever the daily file's redundancy (every copy resent, or only after a failure).
 3. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
    transducer, the meter id the water meter; a serial change is a transducer swap on the same meter.
    The index is still not continuous across the 451 changes in the data (the new transducer starts from
@@ -137,13 +140,18 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | Clip negative consumption to zero | Breaks conservation: the next day absorbs the difference twice |
 | Drop gap days instead of spreading | Loses the volume consumed during a gap, which may be exactly a leak |
 | Linear interpolation of the index | Same as spreading evenly; spreading states it in consumption terms |
-| Keep conflicting copies by choosing one (e.g. the one matching the previous day) | Plausible, but unconfirmed; dropping is safer until Smart Metering explains them |
+| Drop every conflicting midnight | Loses ~5,800 days when the current readings show which copy is right |
+| Choose the copy that matches the previous day | Wrong exactly when the spurious copy is the previous day's value, the most common pattern |
 | Cap daily consumption | Non-domestic meters would be truncated; meter class is not in the data yet |
 | Cleaning at load time | Rejected system-wide (decision log, 2026-10-29) |
 
 ## Testing
 
-- **Synthetic, per rule:** negative value; consistent and conflicting copies; serial change; 1-litre
+- **Regenerated extraction:** Smart Metering is regenerating the files without spurious copies (about a
+  week from 2026-11-03). When they arrive, rerun the CSV–Parquet comparison and the `real_data` tests and
+  update the pinned counts; the copy rule must still hold for the daily file.
+
+- **Synthetic, per rule:** negative value; consistent copies; conflicting copies resolved by current readings, and unresolvable ones; serial change; 1-litre
   backflow; single spike up and dip down; persistent drop (reset); gaps of 1 and 5 days; clock-change days
   (23 and 25 h, Li windows of 2 and 4 h); readings 3 minutes apart; Li at 32,768 and at 10,000.
 - **Properties (Hypothesis):** conservation (sum of daily consumption in a segment equals the index
@@ -157,6 +165,5 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 
 | Question | Who |
 | --- | --- |
-| Why do conflicting midnight copies appear in the export but not in the database? | Smart Metering (examples sent 2026-10-29) |
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
 | At what time is the daily file published? | Smart Metering (open point #11) |
