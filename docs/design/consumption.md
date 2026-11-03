@@ -1,6 +1,6 @@
 # Design: consumption series
 
-Status: draft
+Status: approved (2026-11-03)
 Issue: #5 (implemented by #6, #7, #8)
 
 ## Goals and non-goals
