@@ -78,8 +78,10 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
    counts them. Copies with different values reject the whole midnight (`CONFLICTING_COPY`): the day
    becomes a gap. Pending Smart Metering's explanation; the test below must hold whatever the daily
    file's redundancy (every copy resent, or only after a failure).
-3. **A change of device serial starts a new segment.** The index is not continuous across the 451
-   changes in the data, so no consumption is computed across them.
+3. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
+   transducer, the meter id the water meter; a serial change is a transducer swap on the same meter.
+   The index is still not continuous across the 451 changes in the data (the new transducer starts from
+   its own count), so no consumption is computed across them.
 4. **Single-point outliers are rejected** (`OUTLIER`). Within a segment the index must not decrease by
    more than a tolerance of 10 litres (covers 90% of observed decreases, half of which are exactly the
    1-litre resolution). A midnight that breaks this, and whose removal makes its neighbours consistent
@@ -116,9 +118,9 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 
 ### Daily minimum flow (#8)
 
-- Each reading covers from 00:00 of the previous day to its own time, so later readings in a day cover a
-  longer window and should not be higher. The daily value is the **minimum** of the day's readings,
-  which also absorbs the 0.2% of pairs where a later reading is higher.
+- A later reading in a day can be higher than an earlier one (0.2% of pairs): the local minimum rose in
+  that interval, so the value is not a pure running minimum. The daily value is the **minimum** of the
+  day's readings, the lowest flow the meter reached that day: a leak keeps it above zero.
 
 ### Time and availability
 
@@ -156,7 +158,5 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | Question | Who |
 | --- | --- |
 | Why do conflicting midnight copies appear in the export but not in the database? | Smart Metering (examples sent 2026-10-29) |
-| Does a device serial change mean a transmitter swap (index continues) or a meter swap (index restarts)? The data show both | Aset |
-| Why is a later Lmin reading in a day sometimes higher than an earlier one? | Smart Metering |
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
 | At what time is the daily file published? | Smart Metering (open point #11) |
