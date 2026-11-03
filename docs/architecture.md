@@ -182,6 +182,7 @@ version, publish to the alarm page.
 | Reproducibility | Re-running a logged backtest configuration on the same data gives the same metrics |
 | Explainability | Every alarm has a reason code and a chart with the band |
 | Performance (product) | A meter chart and a filtered alarm list load in well under a second |
+| Timeliness (product) | The day's alarms are ready by 07:30, before the technicians' shift starts |
 
 ## 11. Risks and technical debt
 
@@ -191,7 +192,7 @@ version, publish to the alarm page.
 | Historical data has no arrival times | Best case plus a delay inferred from transmission times, checked against the reported 70% / 95% delivery; record arrival times in production |
 | Survivorship bias: only meters active on 2026-09-30 | Declare it as a limitation |
 | Daily file format not specified by Smart Metering (L1–L4 copies or filled L1 unknown) | Canonical schema supports both; treat the first real daily file as the specification and write its adapter from it |
-| 5,818 conflicting duplicate midnights in the extraction; Smart Metering thinks they are installation or archiving errors to exclude (not yet confirmed) | Exclusion rule in `design/consumption.md`, pending confirmation |
+| 5,818 conflicting duplicate midnights in the extraction, caused by occasional errors in Smart Metering's handheld/concentrator software (confirmed 2026-11-03); a regenerated extraction is on its way | Resolve copies against current readings (`design/consumption.md`); rerun the data checks on the new files |
 | Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
 | Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
 
