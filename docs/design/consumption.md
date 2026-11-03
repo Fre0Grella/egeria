@@ -32,7 +32,7 @@ Measured on the extraction of 2026-10-15 (78.9 M readings, 18,212 meters with mi
 | Consecutive clean midnights one day apart | 15.08 M of 15.29 M steps (98.6%) |
 | Gaps of 2 / 3 / 4–10 / > 10 days | 106 k / 33 k / 57 k / 12.3 k; 761 k missing midnights in all |
 | Missing midnights with a current reading on both sides within 24 h | 1,728 (0.2%): when a midnight is missing, the whole packet is |
-| Days where two transducers report the same midnight | 4,057 on 194 meters; median 3 days per meter, up to 754 |
+| Days where two transducers report the same midnight | 4,057 on 194 meters; median 3 days per meter, up to 754. Short overlaps (171 meters, up to 7 days) are transducer swaps: on 2,574 of 3,230 overlap days one of the two is stopped. 13 meters overlap for more than 60 days, 9 of them with one transducer frozen throughout |
 | Device serial changes inside a meter's history | 451 on 388 meters; index step across them from −819 to +575 m³/day (1st–99th percentile) |
 | Index decreases with the same serial | 21,500; median 1 litre (the resolution), 90th percentile 10 l, 99th 120 l; 69 above 1 m³ |
 | Daily consumption, one-day steps | median 235 l, 99th percentile 4.8 m³, 99.99th 40 m³; 175 days above 100 m³ |
@@ -160,6 +160,7 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | --- | --- |
 | Clip negative consumption to zero | Breaks conservation: the next day absorbs the difference twice |
 | Drop gap days instead of spreading | Loses the volume consumed during a gap, which may be exactly a leak |
+| Keep, on overlap days, the transducer whose index moves (tried 2026-11-03) | Decided day by day it switches back and forth between transducers; each fix (tie-breaks, a choice per meter, dropping frozen transducers) solved one case and opened another, and meters with 3+ segments rose from 78 to 106–116. Keeping the one that continues is simpler and more stable |
 | Split a gap following the meter's usual profile | Adds no information (no real data in gaps) and makes gap days look normal to the band; possible M3 experiment |
 | Drop every conflicting midnight | Loses ~5,800 days when the current readings show which copy is right |
 | Choose the copy that matches the previous day | Wrong exactly when the spurious copy is the previous day's value, the most common pattern |
@@ -187,4 +188,5 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | Question | Who |
 | --- | --- |
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
+| Why do 13 meters have two transducers active for months or years (e.g. 1830042077, 2330023164 with serials 190218 and 190219)? | Smart Metering (examples sent 2026-11-03) |
 | At what time is the daily file published? Egeria needs it early enough to finish before 07:30 (see `../architecture.md`, quality requirements) | Smart Metering (open point #11) |
