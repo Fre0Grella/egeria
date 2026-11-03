@@ -1,6 +1,6 @@
 # Design: consumption series
 
-Status: approved (2026-11-03)
+Status: approved (2026-11-03); midnight index and daily consumption implemented (#6)
 Issue: #5 (implemented by #6, #7, #8)
 
 ## Goals and non-goals
@@ -30,7 +30,9 @@ Measured on the extraction of 2026-10-15 (78.9 M readings, 18,212 meters with mi
 | Fact | Value |
 | --- | --- |
 | Consecutive clean midnights one day apart | 15.08 M of 15.29 M steps (98.6%) |
-| Gaps of 2 / 3 / 4–10 / > 10 days | 106 k / 33 k / 57 k / 12.3 k |
+| Gaps of 2 / 3 / 4–10 / > 10 days | 106 k / 33 k / 57 k / 12.3 k; 761 k missing midnights in all |
+| Missing midnights with a current reading on both sides within 24 h | 1,728 (0.2%): when a midnight is missing, the whole packet is |
+| Days where two transducers report the same midnight | 4,057 on 194 meters; median 3 days per meter, up to 754 |
 | Device serial changes inside a meter's history | 451 on 388 meters; index step across them from −819 to +575 m³/day (1st–99th percentile) |
 | Index decreases with the same serial | 21,500; median 1 litre (the resolution), 90th percentile 10 l, 99th 120 l; 69 above 1 m³ |
 | Daily consumption, one-day steps | median 235 l, 99th percentile 4.8 m³, 99.99th 40 m³; 175 days above 100 m³ |
@@ -64,7 +66,7 @@ def daily_min_flow(readings: LazyFrame[Readings]) -> LazyFrame[DailyMinFlow]
 | `DailyMinFlow` | `meter_id`, `day`, `min_flow_l_h` (Float64), `readings` (Int32) |
 | `Rejected` | `meter_id`, `reading_type`, `measured_at`, `value`, `reason` (enum below) |
 
-Rejection reasons: `NEGATIVE`, `CONFLICTING_COPY`, `OUTLIER`, `OVERFLOW`, `TOO_CLOSE`.
+Rejection reasons: `NEGATIVE`, `CONFLICTING_COPY`, `SERIAL_OVERLAP`, `OUTLIER`, `OVERFLOW`, `TOO_CLOSE`.
 
 Indices are stored as integer litres (`round(m³ × 1000)`), so differences are exact.
 
@@ -81,11 +83,14 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
    rejected (`CONFLICTING_COPY`). If no copy, or more than one, fits, or there is no current reading on
    both sides within a day, the whole midnight is rejected and the day becomes a gap. The test below
    must hold whatever the daily file's redundancy (every copy resent, or only after a failure).
-3. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
+3. **Overlapping transducers: keep the one that continues.** On days when two serials report the same
+   midnight (two different counts, not copies), the serial seen last in the meter's history is kept and
+   the other's readings are rejected (`SERIAL_OVERLAP`).
+4. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
    transducer, the meter id the water meter; a serial change is a transducer swap on the same meter.
    The index is still not continuous across the 451 changes in the data (the new transducer starts from
    its own count), so no consumption is computed across them.
-4. **Single-point outliers are rejected** (`OUTLIER`). Within a segment the index must not decrease by
+5. **Single-point outliers are rejected** (`OUTLIER`). Within a segment the index must not decrease by
    more than a tolerance of 10 litres (covers 90% of observed decreases, half of which are exactly the
    1-litre resolution). A midnight that breaks this, and whose removal makes its neighbours consistent
    again, is rejected. A decrease that persists (every later value lower) starts a new segment instead,
@@ -96,8 +101,11 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 - Consumption of day D is the index at midnight D+1 minus the index at midnight D, in litres, within a
   segment. A day is local: `day_hours` is 23 or 25 on clock-change days.
 - **Gaps are spread evenly.** If k midnights are missing, the total over the k+1 days is divided equally
-  (integer litres, remainder on the last day) and each day carries `spread_days = k+1`. This keeps
-  consumption conserved; the detector decides how far to trust spread days.
+  (integer litres, truncated towards zero, remainder on the last day) and each day carries
+  `spread_days = k+1`. This keeps consumption conserved. No profile-based split: a missing midnight
+  almost never has other real data around it, so any other split would be invented from the meter's
+  past and would make gap days look normal to the band by construction. The detector excludes spread
+  days from the band and judges a gap on its total (#10).
 - **Small decreases are kept as they are** (negative consumption down to −10 l) with `decrease = true`,
   not clipped to zero, so that sums stay exact.
 - **No upper cap.** Non-domestic meters legitimately reach tens of m³ a day; implausible values are a
@@ -133,12 +141,26 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
   and the outlier rule needs the following midnight, so **the last midnight of a series is provisional**
   and may be rejected when the next one arrives.
 
+## Results on the extraction (#6, 2026-11-03)
+
+| Measure | Value |
+| --- | --- |
+| Clean midnights | 15,316,275 |
+| Rejected: negative / conflicting copy / serial overlap / outlier | 4,408 / 2,083 / 3,983 / 796 |
+| Conflicting midnights settled by current readings | 1,464 of 1,766 (83%) |
+| Daily consumption rows | 16,041,539, of which 952,682 spread (5.9%) and 20,530 small decreases |
+| Days of 23 / 25 hours | 44,635 / 35,426 |
+| Meters with 1 / 2 / 3+ segments | 17,669 / 432 / 78 |
+| Conservation per meter | exact for every meter |
+| Run time, whole history | about 2 minutes |
+
 ## Alternatives considered
 
 | Alternative | Why not |
 | --- | --- |
 | Clip negative consumption to zero | Breaks conservation: the next day absorbs the difference twice |
 | Drop gap days instead of spreading | Loses the volume consumed during a gap, which may be exactly a leak |
+| Split a gap following the meter's usual profile | Adds no information (no real data in gaps) and makes gap days look normal to the band; possible M3 experiment |
 | Drop every conflicting midnight | Loses ~5,800 days when the current readings show which copy is right |
 | Choose the copy that matches the previous day | Wrong exactly when the spurious copy is the previous day's value, the most common pattern |
 | Cap daily consumption | Non-domestic meters would be truncated; meter class is not in the data yet |
