@@ -1,11 +1,14 @@
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 
 import dataframely as dy
 import polars as pl
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from egeria.core.consumption import daily_consumption, midnight_index
+from egeria.core.consumption import daily_consumption, index_series, midnight_index
 from egeria.core.readings import TIME_ZONE, Readings
 
 # (meter, serial, type, local time, value in m³)
@@ -28,7 +31,7 @@ def readings(rows: list[Row]) -> dy.LazyFrame[Readings]:
     return Readings.validate(frame, cast=True)
 
 
-def midnights(values: list[float | None], meter: str = "A", serial: str = "S") -> list[Row]:
+def midnights(values: Sequence[float | None], meter: str = "A", serial: str = "S") -> list[Row]:
     """One midnight per day from 2026-03-01; None leaves the day out."""
     start = datetime(2026, 3, 1)
     return [
@@ -38,9 +41,29 @@ def midnights(values: list[float | None], meter: str = "A", serial: str = "S") -
     ]
 
 
+def day(i: int, hour: int = 0, minute: int = 0, start: datetime = datetime(2026, 3, 1)) -> datetime:
+    return start + timedelta(days=i, hours=hour, minutes=minute)
+
+
+def currents(
+    points: list[tuple[datetime, float]], meter: str = "A", serial: str = "S"
+) -> list[Row]:
+    return [(meter, serial, CUR, at, v) for at, v in points]
+
+
 def run(rows: list[Row]) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-    index, rejected = midnight_index(readings(rows))
+    series, rejected = index_series(readings(rows))
+    index = midnight_index(series)
     return index.collect(), rejected.collect(), daily_consumption(index).collect()
+
+
+def rejections(rejected: pl.DataFrame) -> list[tuple[str, float, str]]:
+    """(reading type, value, reason), sorted."""
+    return sorted(
+        rejected.select(
+            pl.col("reading_type").cast(pl.String), "value", pl.col("reason").cast(pl.String)
+        ).rows()
+    )
 
 
 def test_consumption_is_the_difference_of_midnights() -> None:
@@ -114,13 +137,6 @@ def test_spike_and_dip_are_outliers() -> None:
     assert daily["consumption_l"].sum() == 900
 
 
-def test_persistent_drop_starts_a_new_segment() -> None:
-    index, rejected, _ = run(midnights([100.0, 100.2, 3.0, 3.1, 3.3]))
-
-    assert rejected.is_empty()
-    assert index["segment"].to_list() == [0, 0, 1, 1, 1]
-
-
 def test_small_decrease_is_kept() -> None:
     _, _, daily = run(midnights([100.0, 99.999, 100.2]))
 
@@ -144,6 +160,132 @@ def test_clock_change_days_last_23_and_25_hours() -> None:
     assert hours[date(2026, 3, 29)] == 23
     assert hours[date(2026, 10, 25)] == 25
     assert hours[date(2026, 3, 28)] == 24
+
+
+# Drops (docs/design/consumption.md, Drops) ------------------------------------------------
+
+
+def test_midnight_dip_with_current_readings_rejects_only_the_dip() -> None:
+    # 100.080 is 70 l below the current reading before it. Removing it costs one reading; calling
+    # the readings before it a spike would cost two (100.150 and 100.100).
+    rows = midnights([100.000, 100.100, 100.080, 100.300])
+    rows += currents([(day(1, 12), 100.150), (day(2, 12), 100.200)])
+    _, rejected, daily = run(rows)
+
+    assert rejections(rejected) == [("midnight_reading", 100.08, "outlier")]
+    assert daily["consumption_l"].to_list() == [100, 100, 100]
+
+
+def test_lone_midnight_dip_is_ambiguous() -> None:
+    # Without current readings, removing 100.100 or 100.080 costs one reading each.
+    _, rejected, daily = run(midnights([100.000, 100.100, 100.080, 100.300]))
+
+    assert rejections(rejected) == [
+        ("midnight_reading", 100.08, "ambiguous"),
+        ("midnight_reading", 100.1, "ambiguous"),
+    ]
+    assert daily["consumption_l"].to_list() == [100, 100, 100]
+
+
+def test_dip_on_a_current_reading_is_rejected() -> None:
+    rows = midnights([100.000, 100.200]) + currents([(day(0, 12), 99.900)])
+    _, rejected, daily = run(rows)
+
+    assert rejections(rejected) == [("current_reading", 99.9, "outlier")]
+    assert daily["consumption_l"].to_list() == [200]
+
+
+def test_tie_between_current_and_midnight_rejects_the_current() -> None:
+    # Spike fix: reject the current 100.100. Dip fix: reject the midnight 100.030. One each.
+    rows = midnights([100.000, 100.030, 100.200])
+    rows += currents([(day(0, 12), 100.100), (day(1, 12), 100.150)])
+    index, rejected, _ = run(rows)
+
+    assert rejections(rejected) == [("current_reading", 100.1, "outlier")]
+    assert index["index_l"].to_list() == [100000, 100030, 100200]
+
+
+def test_readings_of_one_dip_are_rejected_together() -> None:
+    _, rejected, daily = run(midnights([100.0, 100.1, 100.2, 60.0, 60.1, 60.2, 100.6, 100.7]))
+
+    assert rejections(rejected) == [
+        ("midnight_reading", 60.0, "outlier"),
+        ("midnight_reading", 60.1, "outlier"),
+        ("midnight_reading", 60.2, "outlier"),
+    ]
+    assert daily["consumption_l"].to_list() == [100, 100, 100, 100, 100, 100, 100]
+
+
+@pytest.mark.parametrize(("back_after_days", "segments"), [(7, 1), (8, 2)])
+def test_dip_must_come_back_within_7_days(back_after_days: int, segments: int) -> None:
+    low = [60.0 + i / 10 for i in range(back_after_days)]
+    index, rejected, _ = run(midnights([100.0, 100.1, *low, 100.9, 101.0]))
+
+    assert index["segment"].n_unique() == segments
+    if segments == 1:  # a dip: its readings go
+        assert set(rejected["reason"].cast(pl.String)) == {"outlier"}
+        assert rejected.height == back_after_days
+    else:  # still down after 7 days: a reset, nothing rejected
+        assert rejected.is_empty()
+
+
+def test_small_persistent_drop_is_kept_as_a_decrease() -> None:
+    # An idle meter: flat for a week, then 30 l lower for good. No reading of the week before is
+    # low enough to call the flat week a spike.
+    values = [100.100] * 8 + [100.070 + i / 1000 for i in range(9)]
+    index, rejected, daily = run(midnights(values))
+
+    assert rejected.is_empty()
+    assert index["segment"].n_unique() == 1
+    assert daily.filter(pl.col("decrease")).select("day", "consumption_l").rows() == [
+        (date(2026, 3, 8), -30)
+    ]
+
+
+def test_large_persistent_drop_starts_a_new_segment() -> None:
+    index, rejected, _ = run(midnights([100.0, 100.2] + [3.0 + i / 10 for i in range(9)]))
+
+    assert rejected.is_empty()
+    assert index["segment"].to_list() == [0, 0] + [1] * 9
+
+
+def test_recent_drop_is_pending() -> None:
+    index, rejected, _ = run(midnights([100.0, 100.2, 3.0, 3.1, 3.3]))
+
+    assert index["index_l"].to_list() == [100000, 100200]
+    assert rejections(rejected) == [
+        ("midnight_reading", 3.0, "pending"),
+        ("midnight_reading", 3.1, "pending"),
+        ("midnight_reading", 3.3, "pending"),
+    ]
+
+
+def test_too_close_current_reading_is_skipped_before_the_drop_rule() -> None:
+    rows = midnights([100.000, 100.200])
+    rows += currents([(day(0, 10), 100.100), (day(0, 10, 3), 76.000)])
+    _, rejected, daily = run(rows)
+
+    assert rejections(rejected) == [("current_reading", 76.0, "too_close")]
+    assert daily["consumption_l"].to_list() == [200]
+
+
+def test_flag_needs_3_drops_in_90_days() -> None:
+    # 100 l a day from 1 April (no clock change inside), with 1 m³ one-day dips on days 10, 20, 30.
+    start = datetime(2026, 4, 1)
+    dips = {10, 20, 30}
+    rows = [
+        ("A", "S", MID, day(i, start=start), 100 + i / 10 - (1.0 if i in dips else 0.0))
+        for i in range(130)
+    ]
+    index, rejected, daily = run(rows)
+
+    assert rejected.height == 3
+    flagged = {(d - start.date()).days for d in index.filter("flagged")["day"]}
+    # On from the third drop (day 30, itself rejected) until the first is 90 days old (day 100).
+    assert flagged == set(range(31, 100))
+    # Day D carries the flag at midnight D+1.
+    daily_flagged = {(d - start.date()).days for d in daily.filter("flagged")["day"]}
+    assert daily_flagged == set(range(29, 99))
 
 
 # Properties --------------------------------------------------------------------------------
@@ -223,5 +365,29 @@ def test_no_lookahead(steps: list[int], keep: list[bool], cut: int) -> None:
     early_rows = [r for r in rows if r[3] <= last]
     full, early = run(rows)[2], run(early_rows)[2]
 
-    settled = pl.col("day") < settled_until(early_rows)
+    # A spike fix may reject readings up to 7 days before a later drop (design: time and
+    # availability), so only days more than 7 days before the end are final.
+    settled = pl.col("day") < settled_until(early_rows) - timedelta(days=8)
     assert early.filter(settled).equals(full.filter(settled))
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    steps=st.lists(st.integers(0, 60_000), min_size=2, max_size=30),
+    noon=st.lists(st.integers(0, 100), min_size=30, max_size=30),
+)
+def test_a_series_that_never_goes_down_rejects_nothing(steps: list[int], noon: list[int]) -> None:
+    """A leak only ever raises the index: no jump, however large, is rejected."""
+    index = [100_000 + sum(steps[: i + 1]) for i in range(len(steps))]
+    rows = midnights([v / 1000 for v in index])
+    # A current reading at noon, anywhere between the two midnights around it.
+    rows += currents(
+        [
+            (day(i, 12), (a + (b - a) * noon[i] // 100) / 1000)
+            for i, (a, b) in enumerate(pairwise(index))
+        ]
+    )
+    _, rejected, daily = run(rows)
+
+    assert rejected.is_empty()
+    assert daily["consumption_l"].sum() == index[-1] - index[0]

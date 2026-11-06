@@ -1,6 +1,8 @@
 # Design: consumption series
 
-Status: approved (2026-11-03); midnight index and daily consumption implemented (#6)
+Status: approved (2026-11-03); midnight index and daily consumption implemented (#6). Revision
+approved (2026-11-06, #6): one index series of current and midnight readings, drop rule, transducer
+flag (sections marked *revised*)
 Issue: #5 (implemented by #6, #7, #8)
 
 ## Goals and non-goals
@@ -43,36 +45,63 @@ Measured on the extraction of 2026-10-15 (78.9 M readings, 18,212 meters with mi
 | Hours between consecutive current readings | median 10.1; 1st percentile 3 minutes; 99th 69.5 h; 374 k intervals under 10 minutes |
 | Current readings lower than the previous one | 31,190 of 28.4 M (0.1%) |
 
+Measured on 2026-11-06 on the **index series**: current readings and clean midnights of each meter and
+transducer, in time order (43.69 M readings on 26,554 transducers; see *Index series* below).
+
+| Fact | Value |
+| --- | --- |
+| Decreases between consecutive readings, by type pair (current–current, current–midnight, midnight–current, midnight–midnight) | median 1 l and 90th percentile 8–10 l for every pair: the two types are one register |
+| **Drops** (decrease of more than 10 l) | 2,589, 0.006% of steps |
+| Current readings less than 15 minutes apart | 112 decreases, 49 of them drops, 90th percentile 24,151 l |
+| Time until the series is back at the level before the drop | ≤ 1 day 61%, ≤ 2 days 72%, ≤ 3 days 78%, ≤ 7 days 86%, ≤ 1 month 93%; later or never 195 |
+| Drops still unresolved after 7 days | about 375: 218 of 11–50 l and 158 above 50 l. The 102 small ones not back within 30 days sit on near-idle meters (median use 1 l/day, 79% under 20 l/day) |
+| Drops above 5 m³ not back within 30 days | 37 on 35 meters; 29 never back. Several round sizes (30.0, 300.0, 1,000.4 m³), one exact factor of 10 (5,820.0 → 582.0 m³), one register rollover (999,937 → 0.6 m³). List sent to Smart Metering |
+| Transducers with at least 1 / 2 / 3 / 10 drops | 345 / 130 / 96 / 45 of 26,554; the 96 with 3 or more hold 89% of all drops, the top 50 hold 80% |
+| Old outlier rule (single midnight, original neighbours) | 432 of its 796 rejections are adjacent pairs: a moderate dip or spike also rejects the honest neighbour |
+| Guessing which of an adjacent pair is wrong from the shape around it | right 43 of 76 (57%), below the 63% of always choosing the first |
+
 Timestamps are Europe/Rome local time (see `../architecture.md`, constraints).
 
 ## Interfaces and data contracts
 
 All functions live in `egeria.core`, take and return dataframely-typed lazy frames, and do no I/O.
 
+*Revised:* current and midnight readings are cleaned together into one index series, which both
+`midnight_index` and `interval_flow` read, so every rejection is reported once.
+
 ```python
-def midnight_index(readings: LazyFrame[Readings]) -> tuple[LazyFrame[MidnightIndex], LazyFrame[Rejected]]
+def index_series(readings: LazyFrame[Readings]) -> tuple[LazyFrame[IndexSeries], LazyFrame[Rejected]]
+def midnight_index(series: LazyFrame[IndexSeries]) -> LazyFrame[MidnightIndex]
 def daily_consumption(index: LazyFrame[MidnightIndex]) -> LazyFrame[DailyConsumption]
-def interval_flow(readings: LazyFrame[Readings]) -> tuple[LazyFrame[IntervalFlow], LazyFrame[Rejected]]
+def interval_flow(series: LazyFrame[IndexSeries]) -> LazyFrame[IntervalFlow]
 def night_interval(readings: LazyFrame[Readings]) -> tuple[LazyFrame[NightInterval], LazyFrame[Rejected]]
 def daily_min_flow(readings: LazyFrame[Readings]) -> LazyFrame[DailyMinFlow]
 ```
 
 | Schema | Columns |
 | --- | --- |
-| `MidnightIndex` | `meter_id`, `device_serial`, `day` (date of the midnight), `index_l` (Int64, litres), `copies` (Int32), `segment` (Int32) |
-| `DailyConsumption` | `meter_id`, `day`, `consumption_l` (Int64), `spread_days` (Int16, 1 = no gap), `day_hours` (Int8: 23, 24 or 25), `decrease` (bool) |
-| `IntervalFlow` | `meter_id`, `start`, `end` (datetimes, Rome), `litres` (Int64), `hours` (Float64), `flow_l_h` (Float64) |
+| `IndexSeries` | `meter_id`, `device_serial`, `measured_at` (datetime, Rome), `reading_type` (current or midnight), `index_l` (Int64, litres), `copies` (Int32, 1 for current readings), `segment` (Int32), `flagged` (bool) |
+| `MidnightIndex` | `meter_id`, `device_serial`, `day` (date of the midnight), `index_l` (Int64, litres), `copies` (Int32), `segment` (Int32), `flagged` (bool) |
+| `DailyConsumption` | `meter_id`, `day`, `consumption_l` (Int64), `spread_days` (Int16, 1 = no gap), `day_hours` (Int8: 23, 24 or 25), `decrease` (bool), `flagged` (bool) |
+| `IntervalFlow` | `meter_id`, `start`, `end` (datetimes, Rome), `litres` (Int64), `hours` (Float64), `flow_l_h` (Float64), `flagged` (bool) |
 | `NightInterval` | `meter_id`, `day`, `litres` (Int64), `window_hours` (Int8: 2, 3 or 4), `implausible` (bool) |
 | `DailyMinFlow` | `meter_id`, `day`, `min_flow_l_h` (Float64), `readings` (Int32) |
 | `Rejected` | `meter_id`, `reading_type`, `measured_at`, `value`, `reason` (enum below) |
 
-Rejection reasons: `NEGATIVE`, `CONFLICTING_COPY`, `SERIAL_OVERLAP`, `OUTLIER`, `OVERFLOW`, `TOO_CLOSE`.
+Rejection reasons: `NEGATIVE`, `CONFLICTING_COPY`, `SERIAL_OVERLAP`, `OUTLIER`, `AMBIGUOUS`,
+`PENDING`, `OVERFLOW`, `TOO_CLOSE`. `AMBIGUOUS` and `PENDING` are new in the revision (see *Drops*).
 
 Indices are stored as integer litres (`round(m³ × 1000)`), so differences are exact.
 
 ## Design
 
-### Midnight index (#6)
+### Index series (#6, revised)
+
+Current readings (L0) and midnight readings (L1) are two samplings of the same register: their
+decreases have the same distribution (facts above). They are cleaned together, as one series per
+meter and transducer in time order, so that every reading is checked against its closest neighbours
+whatever their type, and against the other midnight when current readings are missing. The steps run
+in this order:
 
 1. **Negative values are rejected** (`NEGATIVE`). Smart Metering attributes them to overflow or
    transmission errors.
@@ -85,16 +114,79 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
    must hold whatever the daily file's redundancy (every copy resent, or only after a failure).
 3. **Overlapping transducers: keep the one that continues.** On days when two serials report the same
    midnight (two different counts, not copies), the serial seen last in the meter's history is kept and
-   the other's readings are rejected (`SERIAL_OVERLAP`).
+   the other's readings, current readings included, are rejected (`SERIAL_OVERLAP`).
 4. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
    transducer, the meter id the water meter; a serial change is a transducer swap on the same meter.
    The index is still not continuous across the 451 changes in the data (the new transducer starts from
    its own count), so no consumption is computed across them.
-5. **Single-point outliers are rejected** (`OUTLIER`). Within a segment the index must not decrease by
-   more than a tolerance of 10 litres (covers 90% of observed decreases, half of which are exactly the
-   1-litre resolution). A midnight that breaks this, and whose removal makes its neighbours consistent
-   again, is rejected. A decrease that persists (every later value lower) starts a new segment instead,
-   as an index reset.
+5. **Current readings less than 1 hour after the previous kept current reading are skipped**
+   (`TOO_CLOSE`), before the drop rule: readings minutes apart carry the largest drops in the data
+   (90th percentile 24 m³), and with a 1-litre resolution they say nothing about flow.
+6. **Drops are resolved** (`OUTLIER`, `AMBIGUOUS`, `PENDING`, or a new segment), below.
+7. **Transducers are flagged** for quality, below.
+
+#### Drops
+
+The rule walks each transducer's series in time order and compares every reading with the
+**reference**, the last reading kept.
+
+- **A reading at most 10 litres below the reference is kept.** That covers the resolution noise: 90%
+  of decreases are 10 l or less, half are exactly 1 l. It is a small decrease, kept as it is.
+- **A reading more than 10 litres below is a drop.** The register cannot run backwards, so one side
+  is wrong: either the readings from here on are too low (a **dip**), or the reference, and possibly
+  readings before it, are too high (a **spike**). The readings after the drop tell which. There are
+  two candidate fixes, each valid only if the good reading that closes it is within **H = 7 days**
+  of the drop:
+  - *dip fix:* reject this reading and the following ones, up to the first that is back within 10 l
+    of the reference, which must come at most 7 days after the drop;
+  - *spike fix:* reject the reference and the kept readings before it, back to the last one at most
+    10 l above this reading, which must lie at most 7 days before the drop.
+- **The fix that rejects fewer readings wins.** On a tie, the one that rejects fewer midnight readings
+  wins: a current reading is worth less than a midnight. The rejected readings get `OUTLIER`. If the
+  two fixes still tie, the readings of both are rejected as `AMBIGUOUS`: the data cannot say which
+  is wrong, and a guess from the shape of the series was right 57% of the time, below the 63% of
+  always picking the first. This is the case of a lone midnight dip with no current readings
+  around it: 100.000, 100.100, 100.080, 100.300 rejects both 100.100 and 100.080. With current
+  readings between the midnights the counts differ and only the wrong reading goes.
+- **No valid fix: the drop is persistent.** If it is **50 litres or less** it is kept as a decrease
+  (`decrease = true` on that day; no break). If it is **more than 50 litres** the reading starts a new
+  segment, as an index reset.
+- **Rises are never touched.** The rule acts only on a reading below the reference, so a leak (the
+  index climbing faster, and staying up) is never rejected, whatever the size of its jump. What can be
+  rejected is a high value that the meter itself takes back afterwards, which is not water that
+  passed.
+- **Chains are one drop.** The readings of a dip are rejected together by its fix, and the walk goes
+  on from the next kept reading.
+
+**When a drop is decided.** As soon as later readings cannot change the choice: a spike fix of b
+readings is final once b + 1 readings from the drop on are in without the series coming back, or
+earlier if the dip fix turns out shorter. A one-reading spike is decided at the next reading. Without
+a spike fix the drop waits for the series to come back, or for 7 days. Until then the drop and every
+later reading of the transducer are left out and reported as `PENDING`; the next run, with more
+readings, decides them.
+
+H = 7 days resolves 86% of drops (2 days would resolve 72%; the curve flattens after a week) and
+costs a wait only on transducers with a drop actually pending. D = 50 l keeps the small persistent
+drops of near-idle meters as decreases instead of breaking their series into segments: with H = 7
+days about 218 drops are kept as decreases and 158 start a segment.
+
+#### Transducer flag
+
+Drops concentrate on a few transducers: 96 of 26,554 have 3 or more and hold 89% of them. A
+**drop event** is a step between consecutive readings of the series (after steps 1–5) that goes down
+by more than 10 l, whatever its fix. A transducer is **flagged** at a time t when it has at least
+**3 drop events in the 90 days up to t**. The flag only reads the past, so it never changes when
+later readings arrive, and it clears on its own when a transducer behaves again (for example after a
+repair). With these values 93 transducers are flagged at some point, on 0.10% of transducer-days; a
+single drop is too common to mean anything (216 transducers have exactly one).
+
+The flag changes no value. It is carried to `MidnightIndex` (flag at the midnight),
+`DailyConsumption` (flag of the midnight that closes the day, or its gap) and `IntervalFlow` (flag at the end of
+the interval). What a detector does with it is the detector's decision (see non-goals).
+
+### Midnight index (#6)
+
+The midnight readings of the index series, one row per meter and day, with their segment and flag.
 
 ### Daily consumption (#6)
 
@@ -106,18 +198,18 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
   almost never has other real data around it, so any other split would be invented from the meter's
   past and would make gap days look normal to the band by construction. The detector excludes spread
   days from the band and judges a gap on its total (#10).
-- **Small decreases are kept as they are** (negative consumption down to −10 l) with `decrease = true`,
-  not clipped to zero, so that sums stay exact.
+- **Decreases are kept as they are** with `decrease = true`, not clipped to zero, so that sums stay
+  exact: resolution noise of up to 10 l per step, and persistent drops of up to 50 l (*revised*).
 - **No upper cap.** Non-domestic meters legitimately reach tens of m³ a day; implausible values are a
   detector concern once meter class is known.
 
 ### Interval flow (#7)
 
-- Consecutive valid current readings of the same segment give litres, real elapsed hours (computed in
-  UTC, so clock changes are handled) and flow in l/h.
-- **Readings less than 1 hour after the previous kept one are skipped** (`TOO_CLOSE`): with a 1-litre
-  resolution a 3-minute interval moves by 20 l/h per litre. The interval then runs to the next reading.
-- Negative values and decreases follow the midnight rules (`NEGATIVE`, `OUTLIER`).
+- Consecutive current readings of the same segment of the index series give litres, real elapsed
+  hours (computed in UTC, so clock changes are handled) and flow in l/h.
+- Readings less than 1 hour apart are already skipped in the index series (`TOO_CLOSE`): with a
+  1-litre resolution a 3-minute interval moves by 20 l/h per litre. The interval runs to the next
+  kept reading. Negative values and drops are resolved there too (*revised*).
 
 ### Night interval (#8)
 
@@ -138,10 +230,16 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 - These functions only transform the readings they receive. Point-in-time correctness comes from the
   caller passing only readings available by `as_of` (see `evaluation.md`, to be written).
 - Two consequences to keep in mind: consumption of day D exists only once midnight D+1 is available,
-  and the outlier rule needs the following midnight, so **the last midnight of a series is provisional**
-  and may be rejected when the next one arrives.
+  and the drop rule needs later readings, so **the last 7 days of a series are provisional**
+  (*revised*): a rise is a spike only if the meter takes it back, which a spike fix may show up to
+  7 days later (most spikes are one reading and show at the next one), and a pending drop holds
+  back the readings after it for up to 7 days.
+- The transducer flag at a time reads only readings up to that time, so it is never provisional.
 
 ## Results on the extraction (#6, 2026-11-03)
+
+With the first outlier rule (one midnight against its original neighbours); to be remeasured with
+the revision.
 
 | Measure | Value |
 | --- | --- |
@@ -166,6 +264,14 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | Choose the copy that matches the previous day | Wrong exactly when the spurious copy is the previous day's value, the most common pattern |
 | Cap daily consumption | Non-domestic meters would be truncated; meter class is not in the data yet |
 | Cleaning at load time | Rejected system-wide (decision log, 2026-10-29) |
+| Outliers as single midnights against their original neighbours (first rule, 2026-11-03) | A moderate dip or spike also rejects the honest neighbour (432 of 796 rejections are pairs); blind to dips of 2+ days; current readings ignored |
+| Clean midnights and current readings separately | They are one register; separately, a midnight cannot use the current readings around it as neighbours |
+| Pick the wrong one of an ambiguous pair from the shape of the series | Right 57% of the time, below the 63% of a constant choice; a guess would hide strange behaviour |
+| Minimal removal over the whole series (fewest rejections making the series consistent, solved globally) | Same answers on isolated drops, which are almost all of them; a solver is harder to explain and test. The walk with H covers chains |
+| H = 2 days | Resolves 72% of drops instead of 86%; about 280 segments instead of 158 |
+| Every persistent drop starts a segment (D = 10 l) | Breaks the series of near-idle meters into segments for drops of a few tens of litres |
+| Flag a transducer on its first drop, or on lifetime counts | 216 transducers have a single drop; a lifetime count never clears after a repair |
+| Cap the walk by a number of readings instead of a time | Current readings are irregular (median 10 h, 1st percentile 3 minutes); a time span means the same on every meter |
 
 ## Testing
 
@@ -176,10 +282,19 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 - **Synthetic, per rule:** negative value; consistent copies; conflicting copies resolved by current readings, and unresolvable ones; serial change; 1-litre
   backflow; single spike up and dip down; persistent drop (reset); gaps of 1 and 5 days; clock-change days
   (23 and 25 h, Li windows of 2 and 4 h); readings 3 minutes apart; Li at 32,768 and at 10,000.
+- **Synthetic, drop rule (revision, written first):** a dip on one midnight after an honest day,
+  with current readings around it, rejects only the dip; a spike rejects only the spike; a dip on a
+  current reading between two midnights; the same midnight dip without current readings is an
+  ambiguous pair (`AMBIGUOUS`); an ambiguous current–midnight pair rejects the current reading; a dip of 3 readings
+  over 3 days rejected together; a dip back after 8 days is persistent; a persistent 30 l drop kept as
+  a decrease; a persistent 600 l drop starts a segment; current readings 3 minutes apart skipped before
+  the check; a drop near the end is `PENDING` and resolved when later readings arrive; the flag turns
+  on at the third drop event in 90 days and off once fewer than 3 remain.
 - **Properties (Hypothesis):** conservation (sum of daily consumption in a segment equals the index
   difference between its first and last midnight); extra consistent copies never change the result;
   fixed and variable redundancy give identical results; meter independence; no lookahead (removing
-  readings after a date never changes values before its provisional last midnight).
+  readings after a date never changes values more than 7 days before it); **a series that never goes
+  down rejects nothing**, whatever the size of its jumps (a leak is never removed).
 - **Real data (`real_data`):** pinned counts of rejections by reason; Li ≤ daily consumption and
   Lmin × 24 ≤ daily consumption in at least 99% of days.
 
@@ -189,4 +304,7 @@ Indices are stored as integer litres (`round(m³ × 1000)`), so differences are 
 | --- | --- |
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
 | Why do 13 meters have two transducers active for months or years (e.g. 1830042077, 2330023164 with serials 190218 and 190219)? | Smart Metering (examples sent 2026-11-03) |
+| What are the 37 drops above 5 m³ that do not come back (hand corrections, a change of litres per pulse, a register rollover)? List of 2026-11-06 | Smart Metering |
+| On a tie between dip and spike fix, would preferring the side the series comes back to (1100, 6100, 1200, 6200: reject 1200) be right more often than `AMBIGUOUS`? To measure against current readings in the implementation | Marco |
+| Do small decreases (each 10 l or less) add up to a large one over time? Not caught by the drop rule; to measure in the implementation | Marco |
 | At what time is the daily file published? Egeria needs it early enough to finish before 07:30 (see `../architecture.md`, quality requirements) | Smart Metering (open point #11) |
