@@ -260,12 +260,12 @@ With the drop rule (revision of 2026-11-06), on the whole 2026-10-15 extraction 
 | Meters with 1 / 2 / 3+ segments | 17,739 / 407 / 66 |
 | Flagged transducers (meters) | 92 of 18,678 (91); 13,972 flagged days |
 | Conservation per meter | exact for every meter |
-| Run time, whole history | about 7.5 minutes, almost all in `index_series` |
+| Run time, whole history (real-data test) | about 1 minute; peak 10.3 GB RAM, 14.1 GB committed (was 7.5 minutes and 19.1 GB before each stage was computed once, 2026-11-13) |
 
 Against the first rule (one midnight against its original neighbours, 2026-11-03): 711 fewer clean
 midnights (15,316,275 before); midnight outliers 796 → 1,341, plus 166 ambiguous or pending; meters
 with 3+ segments 78 → 66 and with 2 segments 432 → 407, since drops now resolve as dips or spikes
-instead of starting segments; run time about 2 → 7.5 minutes.
+instead of starting segments.
 
 ## Alternatives considered
 
