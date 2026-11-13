@@ -1,0 +1,78 @@
+"""Index series, midnight index and daily consumption on the whole 2026-10-15 extraction.
+
+Counts change when Smart Metering's regenerated extraction arrives. Pinned with the drop rule on
+2026-11-13 (docs/design/consumption.md, Results).
+"""
+
+from datetime import date
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from egeria.adapters.extraction import load_readings
+from egeria.core.consumption import daily_consumption, index_series, midnight_index
+
+pytestmark = pytest.mark.real_data
+
+
+def test_whole_history(readings_dir: Path) -> None:
+    readings = load_readings(readings_dir, date(2023, 1, 1), date(2026, 9, 30))
+    series_lf, rejected_lf = index_series(readings)
+    series, rejected = series_lf.collect(), rejected_lf.collect()
+    index = midnight_index(series.lazy()).collect()
+    daily = daily_consumption(index.lazy()).collect()
+
+    reasons = dict(
+        rejected.group_by(pl.col("reading_type").cast(pl.String), pl.col("reason").cast(pl.String))
+        .len()
+        .select(pl.concat_str("reading_type", "reason", separator=" "), "len")
+        .rows()
+    )
+    conflicts = (
+        rejected.filter(pl.col("reason") == "conflicting_copy")
+        .select("meter_id", day=pl.col("measured_at").dt.date())
+        .unique()
+        .join(
+            index.select("meter_id", "day", kept=pl.lit(True)), on=["meter_id", "day"], how="left"
+        )
+    )
+    with pl.Config(tbl_formatting="ASCII_MARKDOWN"):
+        print(rejected.group_by("reading_type", "reason").len())
+        print(f"conflicting midnights settled by current readings: "
+              f"{conflicts['kept'].sum()} of {conflicts.height}")  # fmt: skip
+
+    assert series.height == 43_054_676
+    assert index.height == 15_315_564
+    assert reasons == {
+        "current_reading negative": 8_092,
+        "midnight_reading negative": 4_408,
+        "midnight_reading conflicting_copy": 2_083,
+        "current_reading serial_overlap": 5_639,
+        "midnight_reading serial_overlap": 3_983,
+        "current_reading too_close": 624_811,
+        "current_reading outlier": 2_756,
+        "midnight_reading outlier": 1_341,
+        "current_reading ambiguous": 406,
+        "midnight_reading ambiguous": 142,
+        "current_reading pending": 57,
+        "midnight_reading pending": 24,
+    }
+    assert (conflicts["kept"].sum(), conflicts.height) == (1_462, 1_766)
+    assert daily.height == 16_042_243
+    assert daily.filter(pl.col("spread_days") > 1).height == 953_633
+    assert daily["decrease"].sum() == 21_077
+    assert series.filter("flagged").select("meter_id", "device_serial").n_unique() == 92
+    # Conservation: per meter, daily consumption adds up to last minus first index of each segment.
+    spans = (
+        index.sort("day")
+        .group_by("meter_id", "segment")
+        .agg(span=pl.col("index_l").last() - pl.col("index_l").first())
+        .group_by("meter_id")
+        .agg(pl.col("span").sum())
+    )
+    totals = daily.group_by("meter_id").agg(total=pl.col("consumption_l").sum())
+    mismatched = spans.join(totals, on="meter_id", how="left").filter(
+        pl.col("span") != pl.col("total").fill_null(0)
+    )
+    assert mismatched.is_empty()
