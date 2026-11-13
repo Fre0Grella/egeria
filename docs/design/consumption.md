@@ -236,21 +236,36 @@ The midnight readings of the index series, one row per meter and day, with their
   back the readings after it for up to 7 days.
 - The transducer flag at a time reads only readings up to that time, so it is never provisional.
 
-## Results on the extraction (#6, 2026-11-03)
+## Results on the extraction (#6, 2026-11-13)
 
-With the first outlier rule (one midnight against its original neighbours); to be remeasured with
-the revision.
+With the drop rule (revision of 2026-11-06), on the whole 2026-10-15 extraction (2023-01-01 to
+2026-09-30); pinned in `tests/test_consumption_real_data.py`.
+
+| Measure | Current readings | Midnight readings |
+| --- | --- | --- |
+| Clean readings in the index series | 27,739,112 | 15,315,564 |
+| Rejected: negative | 8,092 | 4,408 |
+| Rejected: conflicting copy | — | 2,083 |
+| Rejected: serial overlap | 5,639 | 3,983 |
+| Rejected: too close | 624,811 | — |
+| Rejected: outlier (dip or spike) | 2,756 | 1,341 |
+| Rejected: ambiguous / pending | 406 / 57 | 142 / 24 |
 
 | Measure | Value |
 | --- | --- |
-| Clean midnights | 15,316,275 |
-| Rejected: negative / conflicting copy / serial overlap / outlier | 4,408 / 2,083 / 3,983 / 796 |
-| Conflicting midnights settled by current readings | 1,464 of 1,766 (83%) |
-| Daily consumption rows | 16,041,539, of which 952,682 spread (5.9%) and 20,530 small decreases |
-| Days of 23 / 25 hours | 44,635 / 35,426 |
-| Meters with 1 / 2 / 3+ segments | 17,669 / 432 / 78 |
+| Clean midnights (meters) | 15,315,564 (18,212) |
+| Conflicting midnights settled by current readings | 1,462 of 1,766 (83%) |
+| Daily consumption rows | 16,042,243, of which 953,633 spread (5.9%) and 21,077 small decreases |
+| Days of 23 / 25 hours | 44,636 / 35,428 |
+| Meters with 1 / 2 / 3+ segments | 17,739 / 407 / 66 |
+| Flagged transducers (meters) | 92 of 18,678 (91); 13,972 flagged days |
 | Conservation per meter | exact for every meter |
-| Run time, whole history | about 2 minutes |
+| Run time, whole history | about 7.5 minutes, almost all in `index_series` |
+
+Against the first rule (one midnight against its original neighbours, 2026-11-03): 711 fewer clean
+midnights (15,316,275 before); midnight outliers 796 → 1,341, plus 166 ambiguous or pending; meters
+with 3+ segments 78 → 66 and with 2 segments 432 → 407, since drops now resolve as dips or spikes
+instead of starting segments; run time about 2 → 7.5 minutes.
 
 ## Alternatives considered
 

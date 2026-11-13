@@ -1,7 +1,7 @@
 """Index series, midnight index and daily consumption on the whole 2026-10-15 extraction.
 
-Counts change when Smart Metering's regenerated extraction arrives. The counts of the first rule
-(2026-11-03) no longer apply; the drop rule's are pinned after its first whole-history run.
+Counts change when Smart Metering's regenerated extraction arrives. Pinned with the drop rule on
+2026-11-13 (docs/design/consumption.md, Results).
 """
 
 from datetime import date
@@ -42,21 +42,27 @@ def test_whole_history(readings_dir: Path) -> None:
         print(f"conflicting midnights settled by current readings: "
               f"{conflicts['kept'].sum()} of {conflicts.height}")  # fmt: skip
 
-    # TODO(#6): pin index, rejection and daily counts after the first whole-history run with the
-    # drop rule (docs/design/consumption.md, Results).
-    assert set(reasons) <= {
-        f"{kind} {reason}"
-        for kind in ("current_reading", "midnight_reading")
-        for reason in (
-            "negative",
-            "conflicting_copy",
-            "serial_overlap",
-            "too_close",
-            "outlier",
-            "ambiguous",
-            "pending",
-        )
+    assert series.height == 43_054_676
+    assert index.height == 15_315_564
+    assert reasons == {
+        "current_reading negative": 8_092,
+        "midnight_reading negative": 4_408,
+        "midnight_reading conflicting_copy": 2_083,
+        "current_reading serial_overlap": 5_639,
+        "midnight_reading serial_overlap": 3_983,
+        "current_reading too_close": 624_811,
+        "current_reading outlier": 2_756,
+        "midnight_reading outlier": 1_341,
+        "current_reading ambiguous": 406,
+        "midnight_reading ambiguous": 142,
+        "current_reading pending": 57,
+        "midnight_reading pending": 24,
     }
+    assert (conflicts["kept"].sum(), conflicts.height) == (1_462, 1_766)
+    assert daily.height == 16_042_243
+    assert daily.filter(pl.col("spread_days") > 1).height == 953_633
+    assert daily["decrease"].sum() == 21_077
+    assert series.filter("flagged").select("meter_id", "device_serial").n_unique() == 92
     # Conservation: per meter, daily consumption adds up to last minus first index of each segment.
     spans = (
         index.sort("day")
