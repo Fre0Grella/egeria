@@ -1,4 +1,4 @@
-"""Index series, midnight index and daily consumption (docs/design/consumption.md)."""
+"""Index series, midnight index, daily consumption and interval flow (design: consumption.md)."""
 
 import math
 from bisect import bisect_right
@@ -66,6 +66,18 @@ class DailyConsumption(dy.Schema):
     spread_days = dy.Int16(nullable=False, min=1)  # 1 = both midnights known
     day_hours = dy.Int8(nullable=False, min=23, max=25)
     decrease = dy.Bool(nullable=False)
+    flagged = dy.Bool(nullable=False)
+
+
+class IntervalFlow(dy.Schema):
+    """Flow between consecutive current readings of the same segment."""
+
+    meter_id = dy.String(nullable=False)
+    start = dy.Datetime(nullable=False, time_zone=TIME_ZONE)
+    end = dy.Datetime(nullable=False, time_zone=TIME_ZONE)
+    litres = dy.Int64(nullable=False)
+    hours = dy.Float64(nullable=False, min_exclusive=0)
+    flow_l_h = dy.Float64(nullable=False)
     flagged = dy.Bool(nullable=False)
 
 
@@ -560,3 +572,31 @@ def daily_consumption(index: dy.LazyFrame[MidnightIndex]) -> dy.LazyFrame[DailyC
         pl.col("closing_flag").alias("flagged"),
     )
     return DailyConsumption.validate(result, cast=True)
+
+
+def interval_flow(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[IntervalFlow]:
+    """Litres, real elapsed hours and flow between consecutive current readings of a segment."""
+    segment_key = [METER, "segment"]
+    intervals = (
+        series.filter(pl.col("reading_type") == CURRENT)
+        .sort(METER, "measured_at")
+        .with_columns(
+            end=pl.col("measured_at").shift(-1).over(segment_key),
+            litres=(pl.col("index_l").shift(-1) - pl.col("index_l")).over(segment_key),
+            # An interval carries the flag of the reading that closes it.
+            closing_flag=pl.col("flagged").shift(-1).over(segment_key),
+        )
+        .filter(pl.col("end").is_not_null())
+        # Differences of zone-aware datetimes are real elapsed time, clock changes included.
+        .with_columns(hours=(pl.col("end") - pl.col("measured_at")).dt.total_microseconds() / 3.6e9)
+    )
+    result = intervals.select(
+        METER,
+        pl.col("measured_at").alias("start"),
+        "end",
+        "litres",
+        "hours",
+        (pl.col("litres") / pl.col("hours")).alias("flow_l_h"),
+        pl.col("closing_flag").alias("flagged"),
+    )
+    return IntervalFlow.validate(result, cast=True)

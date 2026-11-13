@@ -1,4 +1,4 @@
-"""Index series, midnight index and daily consumption on the whole 2026-10-15 extraction.
+"""Index series, midnight index, daily consumption and interval flow, 2026-10-15 extraction.
 
 Counts change when Smart Metering's regenerated extraction arrives. Pinned with the drop rule on
 2026-11-13 (docs/design/consumption.md, Results).
@@ -12,7 +12,13 @@ import pytest
 
 from egeria.adapters.extraction import count_readings, load_readings
 from egeria.adapters.runtime import available_memory, memory_share
-from egeria.core.consumption import batches_for, daily_consumption, index_series, midnight_index
+from egeria.core.consumption import (
+    batches_for,
+    daily_consumption,
+    index_series,
+    interval_flow,
+    midnight_index,
+)
 
 pytestmark = pytest.mark.real_data
 
@@ -82,3 +88,27 @@ def test_whole_history(readings_dir: Path) -> None:
         pl.col("span") != pl.col("total").fill_null(0)
     )
     assert mismatched.is_empty()
+
+    # Interval flow through aggregates, one lazy query: the 27.7 M intervals are never held.
+    flow = interval_flow(series.lazy()).select(
+        intervals=pl.len(),
+        decreases=(pl.col("litres") < 0).sum(),
+        flagged=pl.col("flagged").sum(),
+        litres=pl.col("litres").sum(),
+    )
+    # Conservation: interval litres add up to last minus first current reading of each segment.
+    time = pl.col("measured_at")
+    spans = (
+        series.lazy()
+        .filter(pl.col("reading_type") == "current_reading")
+        .group_by("meter_id", "segment")
+        .agg(span=pl.col("index_l").get(time.arg_max()) - pl.col("index_l").get(time.arg_min()))
+        .select(pl.col("span").sum())
+    )
+    flow_totals, span_total = pl.collect_all([flow, spans])
+    assert flow_totals.row(0, named=True) == {
+        "intervals": 27_720_066,
+        "decreases": 25_931,
+        "flagged": 20_031,
+        "litres": span_total.item(),
+    }

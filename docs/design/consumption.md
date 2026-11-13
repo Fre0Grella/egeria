@@ -1,6 +1,7 @@
 # Design: consumption series
 
-Status: approved (2026-11-03); midnight index and daily consumption implemented (#6). Revision
+Status: approved (2026-11-03); midnight index and daily consumption implemented (#6), interval flow
+implemented (#7). Revision
 approved (2026-11-06, #6): one index series of current and midnight readings, drop rule, transducer
 flag (sections marked *revised*)
 Issue: #5 (implemented by #6, #7, #8)
@@ -281,6 +282,25 @@ Against the first rule (one midnight against its original neighbours, 2026-11-03
 midnights (15,316,275 before); midnight outliers 796 → 1,341, plus 166 ambiguous or pending; meters
 with 3+ segments 78 → 66 and with 2 segments 432 → 407, since drops now resolve as dips or spikes
 instead of starting segments.
+
+### Interval flow (#7, 2026-11-13)
+
+| Measure | Value |
+| --- | --- |
+| Intervals (meters) | 27,720,066 (18,200) |
+| Hours per interval | median 10.3; 1st percentile 1.5, 99th 70.2; 259,565 over 3 days, 43 over a year |
+| Flow | median 8.6 l/h, 99th percentile 222 l/h, 99.99th 2,067 l/h |
+| Intervals with a small decrease (negative litres) | 25,931; lowest flow −19.7 l/h |
+| Flagged intervals | 20,031 |
+| Flow above 3,125 l/h (Q4 of a DN15 meter) / above 100 m³/h | 871 on 117 meters / 12 on 12 meters |
+| Conservation per segment | exact: interval litres add up to the span of the current readings |
+| Run time, from the index series | about 4 seconds |
+
+The 12 intervals above 100 m³/h are permanent jumps up, mostly of round sizes (+1,000, +3,000,
++30,010, +120,706, +171,504 m³), the rising counterpart of the large drops sent to Smart Metering.
+Rises are never rejected (see *Drops*), so they reach the series as they are; 10 of the 12 also
+show as a day above 100 m³ in daily consumption (232 such days on 37 meters). Plausibility limits
+wait for meter class (open questions).
 
 ## Alternatives considered
 
