@@ -25,6 +25,7 @@ dev = [
 notebooks = [
     "altair>=6.3.0",
     "marimo>=0.25.2",
+    "vl-convert-python>=1.9.0.post1",
 ]
 
 [build-system]
