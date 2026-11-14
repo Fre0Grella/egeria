@@ -1,0 +1,14 @@
+reading_type,reason,rejected
+current_reading,too_close,624811
+current_reading,negative,8092
+current_reading,serial_overlap,5639
+current_reading,outlier,2756
+current_reading,ambiguous,406
+current_reading,pending,57
+midnight_reading,negative,4408
+midnight_reading,serial_overlap,3983
+midnight_reading,conflicting_copy,2083
+midnight_reading,outlier,1341
+midnight_reading,ambiguous,142
+midnight_reading,pending,24
+night_interval,overflow,39

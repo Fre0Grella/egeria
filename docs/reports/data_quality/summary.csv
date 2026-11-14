@@ -1,0 +1,11 @@
+measure,value
+period,2023-01-01 to 2026-09-30
+computed,2026-11-14 03:36
+clean index readings,"43,054,676"
+register steps: persistent drops,148
+register steps: isolated rises,87
+meters with a register step,160
+flagged transducers,92
+meters with 1 segment,"17,774"
+meters with 2 segments,330
+meters with 3 or more segments,110
