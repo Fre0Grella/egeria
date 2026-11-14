@@ -653,3 +653,68 @@ def interval_flow(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[IntervalFlo
         "step",
     )
     return IntervalFlow.validate(result, cast=True)
+
+
+# Night interval and daily minimum flow (#8) ---------------------------------------------------
+
+NIGHT, MIN_FLOW = ReadingType.NIGHT_INTERVAL.value, ReadingType.MIN_FLOW.value
+# A night interval at or above this is the transducer's counter overflowing, not water.
+NIGHT_OVERFLOW_L = 32_768
+
+
+class NightInterval(dy.Schema):
+    """Litres used in the night window (02:00-05:00 local) of each meter and day."""
+
+    meter_id = dy.String(nullable=False)
+    day = dy.Date(nullable=False)
+    litres = dy.Int64(nullable=False, min=0)
+    window_hours = dy.Int8(nullable=False, min=2, max=4)
+    implausible = dy.Bool(nullable=False)
+
+
+class DailyMinFlow(dy.Schema):
+    """The lowest flow each meter reached in a day: a leak keeps it above zero."""
+
+    meter_id = dy.String(nullable=False)
+    day = dy.Date(nullable=False)
+    min_flow_l_h = dy.Float64(nullable=False, min=0)
+    readings = dy.Int32(nullable=False, min=1)
+
+
+def night_interval(
+    readings: dy.LazyFrame[Readings],
+) -> tuple[dy.LazyFrame[NightInterval], dy.LazyFrame[Rejected]]:
+    """One night interval per meter and day; counter overflows are rejected (`OVERFLOW`)."""
+    nights = readings.filter(pl.col("reading_type") == NIGHT)
+    day = pl.col("measured_at").dt.date()
+    # The 02:00-05:00 window holds the clock change: 2 hours in spring, 4 in autumn.
+    day_hours = (_local_midnight(day + pl.duration(days=1)) - _local_midnight(day)).dt.total_hours()
+    window_hours = (day_hours - 21).cast(pl.Int8)
+    litres = pl.col("value").round(0).cast(pl.Int64)
+    kept = nights.filter(pl.col("value") < NIGHT_OVERFLOW_L).select(
+        METER,
+        day.alias("day"),
+        litres.alias("litres"),
+        window_hours.alias("window_hours"),
+        # More than the window at Q4 of a DN15 meter, the same limit as register steps.
+        (litres > window_hours.cast(pl.Int64) * STEP_FLOW_L_H).alias("implausible"),
+    )
+    overflow = _rejected(
+        nights.filter(pl.col("value") >= NIGHT_OVERFLOW_L), RejectReason.OVERFLOW, NIGHT
+    )
+    return NightInterval.validate(kept, cast=True), Rejected.validate(overflow, cast=True)
+
+
+def daily_min_flow(readings: dy.LazyFrame[Readings]) -> dy.LazyFrame[DailyMinFlow]:
+    """The minimum of each meter's minimum-flow readings in a day, over all its serials."""
+    # Copies of a reading collapse first, so `readings` counts reading times; copies that disagree
+    # take part in the minimum like any reading.
+    per_time = (
+        readings.filter(pl.col("reading_type") == MIN_FLOW)
+        .group_by(METER, "measured_at")
+        .agg(pl.col("value").min())
+    )
+    days = per_time.group_by(METER, pl.col("measured_at").dt.date().alias("day")).agg(
+        min_flow_l_h=pl.col("value").min(), readings=pl.len().cast(pl.Int32)
+    )
+    return DailyMinFlow.validate(days, cast=True)

@@ -1,7 +1,7 @@
 # Design: consumption series
 
 Status: approved (2026-11-03); midnight index and daily consumption implemented (#6), interval flow
-implemented (#7). Revision
+implemented (#7), night interval and daily minimum flow implemented (#8). Revision
 approved (2026-11-06, #6): one index series of current and midnight readings, drop rule, transducer
 flag (sections marked *revised*). Revision approved (2026-11-14, #7): register steps, rises and
 persistent drops alike, are marked `step` and never start a segment; segments start only at a serial
@@ -45,6 +45,8 @@ Measured on the extraction of 2026-10-15 (78.9 M readings, 18,212 meters with mi
 | Conflicting midnight copies | 5,793 keys; present in Smart Metering's own CSV files. Cause (Smart Metering, 2026-11-03): occasional manipulation errors in the handheld/concentrator software; in their database most copies of such a midnight are right and one is spurious. Current readings are not affected |
 | Li ≥ 32,768 / 20,000–32,767 / 9,000–19,999 litres | 39 / 12 / 32 |
 | Lmin, consecutive readings in a day where the later is higher | 21,735 of 11.25 M pairs (0.2%) |
+| Li readings (measured 2026-11-14, #8) | 13.53 M on 18,212 meters, all at 05:00, exactly one per meter and day (no copies, never two serials); whole litres, 60% zero, 99th percentile 218 l, maximum 64,923 l; no negatives |
+| Lmin readings (measured 2026-11-14, #8) | 21.70 M on 15,831 meters, at any time of day: 1 to 3 per meter and day, up to 6 or more; whole l/h, 93% zero, 99th percentile 23 l/h; no negatives; 38 readings with two disagreeing copies; 1,991 meter-days with two serials (transducer swaps) |
 | Hours between consecutive current readings | median 10.1; 1st percentile 3 minutes; 99th 69.5 h; 374 k intervals under 10 minutes |
 | Current readings lower than the previous one | 31,190 of 28.4 M (0.1%) |
 
@@ -295,14 +297,20 @@ and `step` when a register step happened since the previous midnight of the segm
 - One value per day, measured at 05:00 over 02:00–05:00 local: `window_hours` is 3, but 2 on the spring
   clock-change day and 4 on the autumn one.
 - Values ≥ 32,768 are rejected (`OVERFLOW`).
-- Values above 9,375 litres are kept with `implausible = true`: that is 3 hours at the maximum flow of a
-  DN15 meter (Q4 = 3.125 m³/h), the usual domestic size.
+- Values above `window_hours` × 3,125 litres are kept with `implausible = true`: the window at the
+  maximum flow of a DN15 meter (Q4 = 3.125 m³/h), the usual domestic size, the same limit as register
+  steps: 9,375 l for 3 hours, 6,250 l and 12,500 l on the clock-change nights.
+- The day of the value is the date of its 05:00 reading, the day whose consumption it belongs to.
 
 ### Daily minimum flow (#8)
 
 - A later reading in a day can be higher than an earlier one (0.2% of pairs): the local minimum rose in
   that interval, so the value is not a pure running minimum. The daily value is the **minimum** of the
   day's readings, the lowest flow the meter reached that day: a leak keeps it above zero.
+- `readings` counts the day's distinct reading times, so a resent copy is not counted twice; copies
+  that disagree (38 in the extraction) take part in the minimum like any reading.
+- On a day with two serials (a transducer swap, 1,991 meter-days) the minimum is over both: a new
+  transducer starting at zero can hide a leak for that one day. Accepted: it is one day per swap.
 
 ### Time and availability
 
@@ -366,6 +374,19 @@ Rises are never rejected (see *Drops*), so they reach the series as they are; 10
 show as a day above 100 m³ in daily consumption (232 such days on 37 meters). They are now marked as
 register steps (*steps*), with the other isolated rises.
 
+### Night interval and daily minimum flow (#8, 2026-11-14)
+
+| Measure | Value |
+| --- | --- |
+| Night intervals (rejected as overflow) | 13,532,245 (39) |
+| Nights of 2 / 4 hours (clock changes) | 39,235 / 24,842 |
+| Implausible nights (above the window at 3,125 l/h) | 37 |
+| Daily minimum flow: days (meters) | 10,447,419 (15,831); 714,231 days above zero |
+| Li ≤ daily consumption (days without gap or step) | 99.87% |
+| Lmin × 24 ≤ daily consumption | 99.43% |
+| Lmin × window ≤ Li | 98.99% strictly; 99.63% within the 10-litre resolution tolerance. Of the strict failures, half exceed Li by 1 to 3 litres (Li counts whole litres) and 61,944 have Li = 0; 8,231 exceed it by more than 500 l, as if Lmin's window did not hold that night (open question) |
+| Run time | both real-data tests 95 s, 8.2 GB peak RAM, unchanged by #8 |
+
 ## Alternatives considered
 
 | Alternative | Why not |
@@ -417,8 +438,9 @@ register steps (*steps*), with the other isolated rises.
   fixed and variable redundancy give identical results; meter independence; no lookahead (removing
   readings after a date never changes values more than 7 days before it); **a series that never goes
   down rejects nothing**, whatever the size of its jumps (a leak is never removed).
-- **Real data (`real_data`):** pinned counts of rejections by reason; Li ≤ daily consumption and
-  Lmin × 24 ≤ daily consumption in at least 99% of days.
+- **Real data (`real_data`):** pinned counts of rejections by reason; Li ≤ daily consumption,
+  Lmin × 24 ≤ daily consumption and Lmin × window ≤ Li + 10 l in at least 99% of days without a gap
+  or a register step (*#8*).
 
 ## Open questions
 
@@ -431,4 +453,5 @@ register steps (*steps*), with the other isolated rises.
 | A change of litres per pulse (one drop is an exact factor of 10) changes the scale of consumption after the step; marking the step day does not cover that | Marco, with Smart Metering's answer |
 | On a tie between dip and spike fix, would preferring the side the series comes back to (1100, 6100, 1200, 6200: reject 1200) be right more often than `AMBIGUOUS`? To measure against current readings in the implementation | Marco |
 | Do small decreases (each 10 l or less) add up to a large one over time? Not caught by the drop rule; to measure in the implementation | Marco |
+| Which window does a minimum-flow reading cover (the hours before the reading, 24 or 48)? 8,231 days have Lmin × 3 above the night's litres by more than 500 l, as if the window missed that night | Smart Metering |
 | At what time is the daily file published? Egeria needs it early enough to finish before 07:30 (see `../architecture.md`, quality requirements) | Smart Metering (open point #11) |
