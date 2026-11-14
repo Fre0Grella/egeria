@@ -10,15 +10,21 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from egeria.adapters.extraction import load_readings
-from egeria.core.consumption import daily_consumption, index_series, midnight_index
+from egeria.adapters.extraction import count_readings, load_readings
+from egeria.adapters.runtime import available_memory, memory_share
+from egeria.core.consumption import batches_for, daily_consumption, index_series, midnight_index
 
 pytestmark = pytest.mark.real_data
 
 
 def test_whole_history(readings_dir: Path) -> None:
-    readings = load_readings(readings_dir, date(2023, 1, 1), date(2026, 9, 30))
-    series_lf, rejected_lf = index_series(readings)
+    start, end = date(2023, 1, 1), date(2026, 9, 30)
+    readings = load_readings(readings_dir, start, end)
+    # Batches of meters sized to this machine's free memory (decision log, 2026-11-14).
+    readings_count = count_readings(readings_dir, start, end)
+    batches = batches_for(readings_count, available_memory(), memory_share())
+    print(f"batches: {batches}")
+    series_lf, rejected_lf = index_series(readings, batches=batches)
     series, rejected = series_lf.collect(), rejected_lf.collect()
     index = midnight_index(series.lazy()).collect()
     daily = daily_consumption(index.lazy()).collect()

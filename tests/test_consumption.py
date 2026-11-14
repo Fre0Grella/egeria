@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from egeria.core.consumption import daily_consumption, index_series, midnight_index
+from egeria.core.consumption import batches_for, daily_consumption, index_series, midnight_index
 from egeria.core.readings import TIME_ZONE, Readings
 
 # (meter, serial, type, local time, value in m³)
@@ -341,6 +341,66 @@ def test_meters_are_independent(a: list[int], b: list[int], keep: list[bool]) ->
 jumpy = st.lists(
     st.one_of(st.integers(-5, 3000), st.integers(-60_000, 60_000)), min_size=3, max_size=40
 )
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    meters=st.lists(st.tuples(jumpy, present), min_size=1, max_size=4),
+    batches=st.integers(2, 6),
+)
+def test_batches_do_not_change_the_result(
+    meters: list[tuple[list[int], list[bool]]], batches: int
+) -> None:
+    """Batches of meters (more batches than meters included) give the one-pass result."""
+    rows = [row for i, (steps, keep) in enumerate(meters) for row in series(steps, keep, f"M{i}")]
+    # One meter also changes transducer halfway, so batches carry several serials.
+    rows += midnights([5.0, 5.1, 5.3], meter="M0", serial="T")
+
+    def outputs(n: int) -> tuple[pl.DataFrame, list[tuple[str, float, str]]]:
+        series_lf, rejected_lf = index_series(readings(rows), batches=n)
+        return series_lf.collect(), rejections(rejected_lf.collect())
+
+    one, many = outputs(1), outputs(batches)
+    assert many[0].equals(one[0])
+    assert many[1] == one[1]
+
+
+GIB = 2**30
+
+
+@pytest.mark.parametrize(
+    ("readings_count", "available", "expected"),
+    [
+        (78_900_000, 64 * GIB, 1),  # a large machine runs the extraction in one pass
+        (78_900_000, int(9.7 * GIB), 2),  # this laptop with its usual programs open
+        (78_900_000, 4 * GIB, 3),
+        (78_900_000, 2 * GIB, 6),
+        (0, 4 * GIB, 1),
+    ],
+)
+def test_batches_follow_the_memory_available(
+    readings_count: int, available: int, expected: int
+) -> None:
+    # 80 bytes per reading against half the available memory.
+    assert batches_for(readings_count, available) == expected
+
+
+def test_batches_need_some_memory() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        batches_for(1_000, 0)
+
+
+def test_a_dedicated_machine_can_use_more_of_its_memory() -> None:
+    laptop = int(9.7 * GIB)
+
+    assert batches_for(78_900_000, laptop, share=0.9) == 1
+    assert batches_for(78_900_000, laptop, share=0.25) == 3
+
+
+@pytest.mark.parametrize("share", [0.0, -0.5, 1.5])
+def test_memory_share_must_be_a_fraction(share: float) -> None:
+    with pytest.raises(ValueError, match="share"):
+        batches_for(1_000, 4 * GIB, share=share)
 
 
 def settled_until(rows: list[Row]) -> date:
