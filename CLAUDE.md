@@ -12,6 +12,7 @@ uv run pytest -m real_data   # tests on the private data, local only
 uv run ruff check . && uv run ruff format --check .
 uv run pyright               # strict
 uv run lint-imports          # layer contract
+uv run --group notebooks marimo edit notebooks/data_quality.py   # data quality report
 ```
 
 All five checks run in CI on every PR and must pass.

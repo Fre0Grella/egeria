@@ -24,3 +24,6 @@ __marimo__/
 
 # IDE
 .vscode/
+
+# marimo session cache (may hold cell outputs computed on private data)
+__marimo__/
