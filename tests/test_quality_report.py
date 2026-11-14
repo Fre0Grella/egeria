@@ -58,17 +58,14 @@ def test_coverage_counts_only_the_days_inside_the_period() -> None:
     assert out.select("days", "per_meter_day").row(0) == (5, 1.0)
 
 
-def test_fleet_leaves_the_edges_of_the_period_empty() -> None:
+def test_fleet_counts_the_meters_active_each_month() -> None:
     # A in March and April, B from April, C only in March.
     rows = (
         daily("A", MARCH, 31) + daily("A", APRIL, 30) + daily("B", APRIL, 30) + daily("C", MARCH, 3)
     )
     out = fleet(readings(rows)).collect()
 
-    assert out.select("month", "active", "new", "removed").rows() == [
-        (MARCH, 2, None, 1),  # every meter is "new" in the first month: left empty
-        (APRIL, 2, 1, None),  # every meter still active is "last seen" in the last month
-    ]
+    assert out.rows() == [(MARCH, 2), (APRIL, 2)]
 
 
 def tables() -> dict[str, pl.DataFrame]:
@@ -101,6 +98,7 @@ def test_markdown_shows_aggregates_and_never_a_meter() -> None:
     assert "# Data quality" in text
     assert "![Readings per active meter and day](data_quality/coverage.svg)" in text
     assert "99.25" in text  # the checks weighted by days: (100 x 1.0 + 300 x 0.99) / 400
+    assert "| midnight (L1) " in text  # readable labels in the first table
     for meter in ("| A ", "| B ", '"A"', '"B"'):
         assert meter not in text
 
@@ -114,3 +112,4 @@ def test_tables_round_trip_through_csv(tmp_path: Path) -> None:
     for name in TABLES:
         assert back[name].height == written[name].height
     assert back["coverage"]["month"].dtype == pl.Date
+

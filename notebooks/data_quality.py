@@ -57,30 +57,11 @@ def _(alt, pl):
             )
             .properties(title="Readings per active meter and day", width=640, height=260)
         )
-        fleet = tables["fleet"]
-        active = (
-            alt.Chart(fleet)
+        fleet = (
+            alt.Chart(tables["fleet"])
             .mark_line(point=True)
             .encode(x=month, y=alt.Y("active:Q", title="Active meters"))
-            .properties(title="Active meters", width=640, height=200)
-        )
-        changes = (
-            alt.Chart(
-                fleet.unpivot(
-                    index="month",
-                    on=["new", "removed"],
-                    variable_name="series",
-                    value_name="meters",
-                ).drop_nulls("meters")
-            )
-            .mark_bar()
-            .encode(
-                x=month,
-                y=alt.Y("meters:Q", title="Meters"),
-                color=alt.Color("series:N", title=""),
-                xOffset="series:N",
-            )
-            .properties(title="Meters seen for the first and the last time", width=640, height=200)
+            .properties(title="Active meters", width=640, height=220)
         )
         consistency = (
             alt.Chart(tables["consistency"])
@@ -94,7 +75,7 @@ def _(alt, pl):
         )
         return {
             "coverage": coverage,
-            "fleet": alt.vconcat(active, changes),
+            "fleet": fleet,
             "consistency": consistency,
         }
 

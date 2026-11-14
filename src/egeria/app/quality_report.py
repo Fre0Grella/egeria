@@ -24,6 +24,12 @@ from egeria.core.consumption import (
 
 TABLES = ("coverage", "fleet", "cleaning", "summary", "consistency")
 FIGURES = ("coverage", "fleet", "consistency")
+LABELS = {
+    "current_reading": "current (L0)",
+    "midnight_reading": "midnight (L1)",
+    "night_interval": "night interval (Li)",
+    "min_flow": "minimum flow (Lmin)",
+}
 
 MONTH = pl.col("measured_at").dt.truncate("1mo").dt.date().alias("month")
 
@@ -59,26 +65,8 @@ def coverage(readings: pl.LazyFrame, start: date, end: date) -> pl.LazyFrame:
 
 
 def fleet(readings: pl.LazyFrame) -> pl.LazyFrame:
-    """Per month: active meters, meters seen for the first time and for the last time.
-
-    The first month of the period counts every meter already installed as new, and the last month
-    every meter still active as last seen: both edges are left empty.
-    """
-    span = readings.group_by("meter_id").agg(first=MONTH.min(), last=MONTH.max())
-    active = readings.group_by(MONTH).agg(active=pl.col("meter_id").n_unique())
-    new = span.group_by(pl.col("first").alias("month")).agg(new=pl.len())
-    removed = span.group_by(pl.col("last").alias("month")).agg(removed=pl.len())
-    months = pl.col("month")
-    return (
-        active.join(new, on="month", how="left")
-        .join(removed, on="month", how="left")
-        .with_columns(pl.col("new", "removed").fill_null(0).cast(pl.Int64))
-        .with_columns(
-            new=pl.when(months == months.min()).then(None).otherwise(pl.col("new")),
-            removed=pl.when(months == months.max()).then(None).otherwise(pl.col("removed")),
-        )
-        .sort("month")
-    )
+    """Per month: meters that sent any reading."""
+    return readings.group_by(MONTH).agg(active=pl.col("meter_id").n_unique()).sort("month")
 
 
 def cleaning(
@@ -200,8 +188,13 @@ def markdown(tables: dict[str, pl.DataFrame], figures: str | None = None) -> str
     totals = (
         cover.group_by("reading_type")
         .agg(pl.col("readings").sum(), pl.col("negative").sum())
-        .with_columns(negative_pct=(pl.col("negative") / pl.col("readings") * 100).round(4))
         .sort("reading_type")
+        .select(
+            pl.col("reading_type").replace_strict(LABELS).alias("Reading type"),
+            pl.col("readings").alias("Readings"),
+            pl.col("negative").alias("Negative"),
+            (pl.col("negative") / pl.col("readings") * 100).round(4).alias("Negative (%)"),
+        )
     )
     completeness = (
         cover.group_by("reading_type")
@@ -237,9 +230,15 @@ to this file.
 
 ## Readings and negative values
 
+The meters send four kinds of reading. Two are the meter's index, the litres counted since it was
+installed: a **current reading** at each transmission and a **midnight reading** once a day. The
+other two are computed by the meter itself: the **night interval**, the litres used between 02:00
+and 05:00, and the **minimum flow**, the lowest flow over the last day or two. For each kind, the
+table gives the readings in the period, how many carry a negative value, and their share.
+
 {_table(totals)}
 
-Only index readings (current and midnight) can be negative; the consumption series rejects them.
+Only index readings can be negative, about 3 in 10,000; the consumption series rejects them.
 
 ## Coverage per reading type
 
@@ -251,13 +250,11 @@ sending each type.
 
 ## Fleet
 
-Active meters went from {active["active"][0]:,} in {active["month"][0]:%B %Y} to
-{active["active"][-1]:,} in {active["month"][-1]:%B %Y}: {fleet_table["new"].sum():,} meters
-joined after the first month, {fleet_table["removed"].sum():,} stopped reporting before the last
-one. The first and last month are left out of these counts: they hold every meter already
-installed and every meter still active.
+Meters that sent any reading in the month: from {active["active"][0]:,} in
+{active["month"][0]:%B %Y} to {active["active"][-1]:,} in {active["month"][-1]:%B %Y}, as remote
+reading was rolled out.
 
-{figure("fleet", "Active, new and removed meters")}
+{figure("fleet", "Active meters")}
 ## What the cleaning removes and marks
 
 {_table(tables["cleaning"])}
