@@ -6,6 +6,9 @@
 *.docx
 *.duckdb
 data/
+# Except the data quality report's aggregate tables, committed on purpose: no meter ids
+# (tests/test_quality_report.py checks it).
+!docs/reports/**/*.csv
 
 # Python
 .venv/
@@ -19,11 +22,10 @@ __pycache__/
 mlflow.db
 mlruns/
 mlartifacts/
+# marimo session cache: may hold cell outputs computed on private data
 __marimo__/
 .env
 
 # IDE
 .vscode/
 
-# marimo session cache (may hold cell outputs computed on private data)
-__marimo__/

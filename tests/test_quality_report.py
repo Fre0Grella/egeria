@@ -113,3 +113,15 @@ def test_tables_round_trip_through_csv(tmp_path: Path) -> None:
         assert back[name].height == written[name].height
     assert back["coverage"]["month"].dtype == pl.Date
 
+
+REPORT = Path(__file__).resolve().parents[1] / "docs" / "reports"
+
+
+def test_committed_report_tables_hold_no_meter_ids() -> None:
+    """The report's CSV tables are an exception to the repository's no-CSV rule: aggregates only."""
+    tables = sorted(REPORT.rglob("*.csv"))
+    assert tables, "the committed report has no tables"
+    forbidden = {"meter_id", "device_serial", "matricola", "seriale"}
+    for table in tables:
+        header = {column.lower() for column in pl.read_csv(table, n_rows=0).columns}
+        assert not header & forbidden, f"{table.name} has an id column"
