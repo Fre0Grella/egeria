@@ -222,17 +222,19 @@ def test_readings_of_one_dip_are_rejected_together() -> None:
     assert daily["consumption_l"].to_list() == [100, 100, 100, 100, 100, 100, 100]
 
 
-@pytest.mark.parametrize(("back_after_days", "segments"), [(7, 1), (8, 2)])
-def test_dip_must_come_back_within_7_days(back_after_days: int, segments: int) -> None:
+@pytest.mark.parametrize("back_after_days", [7, 8])
+def test_dip_must_come_back_within_7_days(back_after_days: int) -> None:
     low = [60.0 + i / 10 for i in range(back_after_days)]
     index, rejected, _ = run(midnights([100.0, 100.1, *low, 100.9, 101.0]))
 
-    assert index["segment"].n_unique() == segments
-    if segments == 1:  # a dip: its readings go
+    assert index["segment"].n_unique() == 1
+    if back_after_days <= 7:  # a dip: its readings go
         assert set(rejected["reason"].cast(pl.String)) == {"outlier"}
         assert rejected.height == back_after_days
-    else:  # still down after 7 days: a reset, nothing rejected
+        assert not index["step"].any()
+    else:  # still down after 7 days: a register step, nothing rejected, same segment
         assert rejected.is_empty()
+        assert index.filter("step")["day"].to_list() == [date(2026, 3, 3)]
 
 
 def test_small_persistent_drop_is_kept_as_a_decrease() -> None:
@@ -248,11 +250,86 @@ def test_small_persistent_drop_is_kept_as_a_decrease() -> None:
     ]
 
 
-def test_large_persistent_drop_starts_a_new_segment() -> None:
-    index, rejected, _ = run(midnights([100.0, 100.2] + [3.0 + i / 10 for i in range(9)]))
+def test_large_persistent_drop_is_a_step_in_the_same_segment() -> None:
+    index, rejected, daily = run(midnights([100.0, 100.2] + [3.0 + i / 10 for i in range(9)]))
 
     assert rejected.is_empty()
-    assert index["segment"].to_list() == [0, 0] + [1] * 9
+    assert index["segment"].to_list() == [0] * 11
+    # The value is kept as read; the day holding the drop is marked, the others are not.
+    assert daily.filter("step").select("day", "consumption_l", "decrease").rows() == [
+        (date(2026, 3, 2), -97_200, True)
+    ]
+    assert daily["consumption_l"].sum() == 3_800 - 100_000
+
+
+# Register steps (rises) ---------------------------------------------------------------------
+
+
+def with_noon_currents(values: list[float]) -> list[Row]:
+    """Midnights of `values` and, each day, a current reading at noon halfway to the next one."""
+    rows = midnights(values)
+    rows += currents([(day(i, 12), (a + b) / 2) for i, (a, b) in enumerate(pairwise(values))])
+    return rows
+
+
+def test_isolated_jump_is_a_step_and_the_series_goes_on() -> None:
+    # 100 l a day; the register jumps by 3,000 m3 between midnight and noon of day 5.
+    values = [100.0 + i / 10 + (3_000 if i >= 6 else 0) for i in range(10)]
+    rows = midnights(values) + currents(
+        [(day(i, 12), 100.05 + i / 10 + (3_000 if i >= 5 else 0)) for i in range(9)]
+    )
+    index, rejected, daily = run(rows)
+    flow = flows(rows)
+
+    assert rejected.is_empty()
+    assert index["segment"].n_unique() == 1
+    assert daily.filter("step")["day"].to_list() == [date(2026, 3, 6)]
+    stepped = flow.filter("step").select(local("start"), local("end"))
+    assert stepped.rows() == [(day(4, 12), day(5, 12))]
+    assert not flow.filter(~pl.col("step"))["flow_l_h"].gt(10).any()
+
+
+def test_sustained_high_flow_is_never_a_step() -> None:
+    # A leak of 5 m3/h from day 4 on a 100 l/day meter, and a big meter at 10 m3/h throughout.
+    leak = [100.0 + i / 10 + max(0, i - 4) * 120.0 for i in range(10)]
+    big = [500.0 + i * 240.0 for i in range(10)]
+    rows = with_noon_currents(leak) + [
+        (m, s, kind, at, v) for (_, s, kind, at, v) in with_noon_currents(big) for m in ["B"]
+    ]
+    index, _, daily = run(rows)
+
+    assert not index["step"].any()
+    assert not daily["step"].any()
+    assert not flows(rows)["step"].any()
+
+
+def test_jump_under_the_domestic_maximum_flow_is_not_a_step() -> None:
+    # +30 m3 between two midnights: 1.25 m3/h, possible for a domestic meter.
+    values = [100.0 + i / 10 + (30 if i >= 5 else 0) for i in range(10)]
+    _, _, daily = run(midnights(values))
+
+    assert not daily["step"].any()
+
+
+def test_step_inside_a_gap_marks_every_spread_day() -> None:
+    values: list[float | None] = [100.0, 100.1, 100.2, None, None, 3_100.5, 3_100.6, 3_100.7]
+    _, _, daily = run(midnights(values))
+
+    assert daily.filter("step").select("day", "spread_days").rows() == [
+        (date(2026, 3, 3), 3),
+        (date(2026, 3, 4), 3),
+        (date(2026, 3, 5), 3),
+    ]
+
+
+def test_readings_minutes_apart_do_not_make_a_step() -> None:
+    # 60 l one minute after midnight: 3,600 l/h over a minute, but under an hour counts as an hour.
+    rows = midnights([100.0 + i / 10 for i in range(6)])
+    rows += currents([(day(3, 0, 1), 100.36)])
+    index, _, daily = run(rows)
+
+    assert not index["step"].any()
+    assert not daily["step"].any()
 
 
 def test_recent_drop_is_pending() -> None:

@@ -17,8 +17,13 @@ BRACKET_WINDOW = "1d"
 MIN_CURRENT_GAP_US = 3_600 * 10**6
 # H: a dip or a spike must be closed by a good reading within this time of the drop.
 DROP_WINDOW_US = 7 * 86_400 * 10**6
-# D: a persistent drop up to this size is kept as a decrease; a larger one is a reset.
+# D: a persistent drop up to this size is kept as a decrease; a larger one is a register step.
 PERSISTENT_DECREASE_L = 50
+# A rise is a register step when its flow is above Q4 of a DN15 meter and this many times the flow
+# of both neighbouring intervals; intervals shorter than STEP_MIN_HOURS count as that long.
+STEP_FLOW_L_H = 3_125
+STEP_RATIO = 50
+STEP_MIN_HOURS = 1.0
 # A transducer is flagged with at least FLAG_DROPS drop events in the trailing FLAG_WINDOW.
 FLAG_DROPS = 3
 FLAG_WINDOW_US = 90 * 86_400 * 10**6
@@ -35,7 +40,11 @@ KIND = pl.Enum([CURRENT, MIDNIGHT])  # same order as the strings, so sorts are u
 
 
 class IndexSeries(dy.Schema):
-    """Clean current and midnight readings of every meter, in one series per transducer."""
+    """Clean current and midnight readings of every meter, in one series per transducer.
+
+    Rows are in time order per meter, as `index_series` returns them; the functions reading the
+    series rely on it.
+    """
 
     meter_id = dy.String(nullable=False)
     device_serial = dy.String(nullable=False)
@@ -45,10 +54,11 @@ class IndexSeries(dy.Schema):
     copies = dy.Int32(nullable=False, min=1)
     segment = dy.Int32(nullable=False, min=0)
     flagged = dy.Bool(nullable=False)
+    step = dy.Bool(nullable=False)  # a register step: a jump of the index that is not water
 
 
 class MidnightIndex(dy.Schema):
-    """One clean index per meter and day; a new segment starts where the index is not continuous."""
+    """One clean index per meter and day; `step`: a register step since the previous midnight."""
 
     meter_id = dy.String(nullable=False)
     device_serial = dy.String(nullable=False)
@@ -57,6 +67,7 @@ class MidnightIndex(dy.Schema):
     copies = dy.Int32(nullable=False, min=1)
     segment = dy.Int32(nullable=False, min=0)
     flagged = dy.Bool(nullable=False)
+    step = dy.Bool(nullable=False)
 
 
 class DailyConsumption(dy.Schema):
@@ -67,6 +78,7 @@ class DailyConsumption(dy.Schema):
     day_hours = dy.Int8(nullable=False, min=23, max=25)
     decrease = dy.Bool(nullable=False)
     flagged = dy.Bool(nullable=False)
+    step = dy.Bool(nullable=False)
 
 
 class IntervalFlow(dy.Schema):
@@ -79,6 +91,7 @@ class IntervalFlow(dy.Schema):
     hours = dy.Float64(nullable=False, min_exclusive=0)
     flow_l_h = dy.Float64(nullable=False)
     flagged = dy.Bool(nullable=False)
+    step = dy.Bool(nullable=False)
 
 
 def _litres(value: pl.Expr) -> pl.Expr:
@@ -215,14 +228,15 @@ def _too_close(series: pl.DataFrame) -> list[int]:
 def _walk(t: list[int], v: list[int], midnight: list[bool]) -> tuple[dict[int, str], list[int]]:
     """Resolve the drops of one transducer's series (design: Drops).
 
-    Returns the reason of every rejected position and the positions that start a new segment.
+    Returns the reason of every rejected position and the positions of persistent drops above D
+    (register steps). A spike fix never looks back past such a drop.
     """
     tol, window = INDEX_TOLERANCE_L, DROP_WINDOW_US
     n = len(v)
     rejected: dict[int, str] = {}
-    resets: list[int] = []
+    steps: list[int] = []
     kept: list[int] = []
-    segment_start = 0  # position in `kept` where the current segment starts
+    drop_start = 0  # position in `kept` after the last persistent drop: spike fixes stop there
     i = 0
     while i < n:
         if not kept or v[i] >= v[kept[-1]] - tol:
@@ -233,7 +247,7 @@ def _walk(t: list[int], v: list[int], midnight: list[bool]) -> tuple[dict[int, s
 
         # Spike fix: reject kept readings back to the last one close enough to this reading.
         spike_from: int | None = None
-        for k in range(len(kept) - 1, segment_start - 1, -1):
+        for k in range(len(kept) - 1, drop_start - 1, -1):
             if t[kept[k]] < t[i] - window:
                 break
             if v[kept[k]] <= v[i] + tol:
@@ -282,11 +296,11 @@ def _walk(t: list[int], v: list[int], midnight: list[bool]) -> tuple[dict[int, s
             del kept[spike_from:]  # this reading is now in line with the new reference
         else:  # persistent
             if v[ref] - v[i] > PERSISTENT_DECREASE_L:
-                resets.append(i)
-                segment_start = len(kept)
+                steps.append(i)
+                drop_start = len(kept)
             kept.append(i)
             i += 1
-    return rejected, resets
+    return rejected, steps
 
 
 def _flags(t: list[int], events: list[int]) -> list[bool]:
@@ -297,7 +311,7 @@ def _flags(t: list[int], events: list[int]) -> list[bool]:
 
 
 def _resolve_drops(walk: pl.DataFrame) -> list[pl.Series]:
-    """`reason` (null when kept), `reset` and `flagged` for each row of the walk input, which is
+    """`reason` (null when kept), `drop_step` and `flagged` for each row of the walk input, which is
     sorted by transducer, time and reading type."""
     narrow = walk.select(
         pl.col("tid").alias("transducer"),
@@ -316,16 +330,16 @@ def _resolve_drops(walk: pl.DataFrame) -> list[pl.Series]:
     troubled = live.filter(pl.col("event"))["transducer"].unique()
 
     reasons: dict[int, str] = dict.fromkeys(too_close, RejectReason.TOO_CLOSE.value)
-    resets: list[int] = []
+    steps: list[int] = []
     flagged: list[int] = []
     for group in live.filter(pl.col("transducer").is_in(troubled.implode())).partition_by(
         "transducer", maintain_order=True
     ):
         rows: list[int] = group["row"].to_list()
         t: list[int] = group["t"].to_list()
-        rejected, starts = _walk(t, group["index_l"].to_list(), group["midnight"].to_list())
+        rejected, drops = _walk(t, group["index_l"].to_list(), group["midnight"].to_list())
         reasons.update((rows[m], reason) for m, reason in rejected.items())
-        resets += [rows[m] for m in starts]
+        steps += [rows[m] for m in drops]
         events = [x for x, on in zip(t, group["event"].to_list(), strict=True) if on]
         flagged += [row for row, on in zip(rows, _flags(t, events), strict=True) if on]
 
@@ -334,9 +348,26 @@ def _resolve_drops(walk: pl.DataFrame) -> list[pl.Series]:
         pl.repeat(None, n, dtype=pl.String, eager=True)
         .scatter(list(reasons), list(reasons.values()))
         .alias("reason"),
-        pl.repeat(False, n, eager=True).scatter(resets, True).alias("reset"),
+        pl.repeat(False, n, eager=True).scatter(steps, True).alias("drop_step"),
         pl.repeat(False, n, eager=True).scatter(flagged, True).alias("flagged"),
     ]
+
+
+def _rise_flow(key: list[str]) -> pl.Expr:
+    """Flow of the interval each reading closes, from the previous reading of the segment; intervals
+    shorter than STEP_MIN_HOURS count as that long (design: Register steps)."""
+    hours = (pl.col("measured_at") - pl.col("measured_at").shift(1)).dt.total_microseconds() / 3.6e9
+    litres = pl.col("index_l") - pl.col("index_l").shift(1)
+    return (litres / hours.clip(lower_bound=STEP_MIN_HOURS)).over(key).alias("rise_flow")
+
+
+def _rise_step(key: list[str]) -> pl.Expr:
+    """A rise above STEP_FLOW_L_H and STEP_RATIO times both neighbouring intervals' flow."""
+    flow = pl.col("rise_flow")
+    neighbours = pl.max_horizontal(
+        flow.shift(1).over(key).fill_null(0), flow.shift(-1).over(key).fill_null(0)
+    )
+    return ((flow > STEP_FLOW_L_H) & (flow > STEP_RATIO * neighbours)).fill_null(False)
 
 
 def batches_for(readings: int, available_bytes: int, share: float = MEMORY_SHARE) -> int:
@@ -464,16 +495,17 @@ def _index_batch(readings: pl.LazyFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
     series = (
         resolved.filter(pl.col("reason").is_null())
         .sort("meter_rank", "measured_at", "tid", "reading_type")
+        # A new segment only at a change of transducer (design: Register steps).
         .with_columns(
-            segment=(
-                (pl.col("tid") != pl.col("tid").shift(1).over("meter_rank")).fill_null(True)
-                | pl.col("reset")
-            )
+            segment=(pl.col("tid") != pl.col("tid").shift(1).over("meter_rank"))
+            .fill_null(True)
             .cum_sum()
             .over("meter_rank")
             .cast(pl.Int32)
             - 1
         )
+        .with_columns(_rise_flow(["meter_rank", "segment"]))
+        .with_columns(step=pl.col("drop_step") | _rise_step(["meter_rank", "segment"]))
         .join(names, on="tid", how="left", maintain_order="left")
         .select(
             METER,
@@ -484,6 +516,7 @@ def _index_batch(readings: pl.LazyFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
             "copies",
             "segment",
             "flagged",
+            "step",
         )
     )
     dropped = (
@@ -513,15 +546,26 @@ def _index_batch(readings: pl.LazyFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
 
 
 def midnight_index(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[MidnightIndex]:
-    """The midnight readings of the index series, one per meter and day."""
-    index = series.filter(pl.col("reading_type") == MIDNIGHT).select(
-        METER,
-        "device_serial",
-        pl.col("measured_at").dt.date().alias("day"),
-        "index_l",
-        "copies",
-        "segment",
-        "flagged",
+    """The midnight readings of the index series, one per meter and day, each with `step` when a
+    register step happened since the previous midnight of the segment."""
+    segment_key = [METER, "segment"]
+    index = (
+        series.with_columns(steps_so_far=pl.col("step").cum_sum().over(segment_key))
+        .filter(pl.col("reading_type") == MIDNIGHT)
+        .select(
+            METER,
+            "device_serial",
+            pl.col("measured_at").dt.date().alias("day"),
+            "index_l",
+            "copies",
+            "segment",
+            "flagged",
+            step=(
+                pl.col("steps_so_far")
+                - pl.col("steps_so_far").shift(1).over(segment_key).fill_null(0)
+            )
+            > 0,
+        )
     )
     return MidnightIndex.validate(index, cast=True)
 
@@ -538,8 +582,9 @@ def daily_consumption(index: dy.LazyFrame[MidnightIndex]) -> dy.LazyFrame[DailyC
         .with_columns(
             next_day=pl.col("day").shift(-1).over(segment_key),
             total=(pl.col("index_l").shift(-1) - pl.col("index_l")).over(segment_key),
-            # A day carries the flag of the midnight that closes it (or closes its gap).
+            # A day carries the flag and the step of the midnight that closes it (or its gap).
             closing_flag=pl.col("flagged").shift(-1).over(segment_key),
+            closing_step=pl.col("step").shift(-1).over(segment_key),
         )
         .filter(pl.col("next_day").is_not_null())
         .with_columns(spread_days=(pl.col("next_day") - pl.col("day")).dt.total_days())
@@ -570,21 +615,28 @@ def daily_consumption(index: dy.LazyFrame[MidnightIndex]) -> dy.LazyFrame[DailyC
         ).alias("day_hours"),
         (pl.col("consumption_l") < 0).alias("decrease"),
         pl.col("closing_flag").alias("flagged"),
+        pl.col("closing_step").alias("step"),
     )
     return DailyConsumption.validate(result, cast=True)
 
 
 def interval_flow(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[IntervalFlow]:
-    """Litres, real elapsed hours and flow between consecutive current readings of a segment."""
+    """Litres, real elapsed hours and flow between consecutive current readings of a segment.
+
+    The series is in time order per meter (`IndexSeries`), so no sort is needed here.
+    """
     segment_key = [METER, "segment"]
     intervals = (
-        series.filter(pl.col("reading_type") == CURRENT)
-        .sort(METER, "measured_at")
+        # Steps of any reading, midnights included, before keeping the current readings.
+        series.with_columns(steps_so_far=pl.col("step").cum_sum().over(segment_key))
+        .filter(pl.col("reading_type") == CURRENT)
         .with_columns(
             end=pl.col("measured_at").shift(-1).over(segment_key),
             litres=(pl.col("index_l").shift(-1) - pl.col("index_l")).over(segment_key),
-            # An interval carries the flag of the reading that closes it.
+            # An interval carries the flag of the reading that closes it, and `step` when a register
+            # step lies inside it.
             closing_flag=pl.col("flagged").shift(-1).over(segment_key),
+            step=(pl.col("steps_so_far").shift(-1) - pl.col("steps_so_far")).over(segment_key) > 0,
         )
         .filter(pl.col("end").is_not_null())
         # Differences of zone-aware datetimes are real elapsed time, clock changes included.
@@ -598,5 +650,6 @@ def interval_flow(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[IntervalFlo
         "hours",
         (pl.col("litres") / pl.col("hours")).alias("flow_l_h"),
         pl.col("closing_flag").alias("flagged"),
+        "step",
     )
     return IntervalFlow.validate(result, cast=True)

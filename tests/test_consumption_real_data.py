@@ -1,7 +1,7 @@
 """Index series, midnight index, daily consumption and interval flow, 2026-10-15 extraction.
 
 Counts change when Smart Metering's regenerated extraction arrives. Pinned with the drop rule on
-2026-11-13 (docs/design/consumption.md, Results).
+2026-11-13 and with register steps on 2026-11-14 (docs/design/consumption.md, Results).
 """
 
 from datetime import date
@@ -71,10 +71,20 @@ def test_whole_history(readings_dir: Path) -> None:
         "midnight_reading pending": 24,
     }
     assert (conflicts["kept"].sum(), conflicts.height) == (1_462, 1_766)
-    assert daily.height == 16_042_243
-    assert daily.filter(pl.col("spread_days") > 1).height == 953_633
-    assert daily["decrease"].sum() == 21_077
+    assert daily.height == 16_043_522
+    assert daily.filter(pl.col("spread_days") > 1).height == 954_824
+    assert daily["decrease"].sum() == 22_348
     assert series.filter("flagged").select("meter_id", "device_serial").n_unique() == 92
+    # Register steps: 148 persistent drops and 87 isolated rises, on 160 meters; segments only at
+    # serial changes.
+    previous = pl.col("index_l").shift(1).over("meter_id", "segment")
+    steps = series.with_columns(down=pl.col("index_l") < previous).filter("step")
+    assert (steps.height, steps["down"].sum()) == (235, 148)
+    assert daily["step"].sum() == 1_423
+    segments = (
+        series.group_by("meter_id").agg(n=pl.col("segment").n_unique())["n"].clip(upper_bound=3)
+    )
+    assert segments.value_counts().sort("n").rows() == [(1, 17_774), (2, 330), (3, 110)]
     # Conservation: per meter, daily consumption adds up to last minus first index of each segment.
     spans = (
         index.sort("day")
@@ -94,6 +104,7 @@ def test_whole_history(readings_dir: Path) -> None:
         intervals=pl.len(),
         decreases=(pl.col("litres") < 0).sum(),
         flagged=pl.col("flagged").sum(),
+        steps=pl.col("step").sum(),
         litres=pl.col("litres").sum(),
     )
     # Conservation: interval litres add up to last minus first current reading of each segment.
@@ -107,8 +118,9 @@ def test_whole_history(readings_dir: Path) -> None:
     )
     flow_totals, span_total = pl.collect_all([flow, spans])
     assert flow_totals.row(0, named=True) == {
-        "intervals": 27_720_066,
-        "decreases": 25_931,
-        "flagged": 20_031,
+        "intervals": 27_720_197,
+        "decreases": 26_057,
+        "flagged": 20_084,
+        "steps": 214,
         "litres": span_total.item(),
     }

@@ -3,7 +3,9 @@
 Status: approved (2026-11-03); midnight index and daily consumption implemented (#6), interval flow
 implemented (#7). Revision
 approved (2026-11-06, #6): one index series of current and midnight readings, drop rule, transducer
-flag (sections marked *revised*)
+flag (sections marked *revised*). Revision approved (2026-11-14, #7): register steps, rises and
+persistent drops alike, are marked `step` and never start a segment; segments start only at a serial
+change (sections marked *steps*)
 Issue: #5 (implemented by #6, #7, #8)
 
 ## Goals and non-goals
@@ -61,6 +63,19 @@ transducer, in time order (43.69 M readings on 26,554 transducers; see *Index se
 | Old outlier rule (single midnight, original neighbours) | 432 of its 796 rejections are adjacent pairs: a moderate dip or spike also rejects the honest neighbour |
 | Guessing which of an adjacent pair is wrong from the shape around it | right 43 of 76 (57%), below the 63% of always choosing the first |
 
+Measured on 2026-11-14 on the **interval flow** (#7), where the problem showed up: 12 intervals
+above 100 m³/h, up to 11,000 m³/h, far beyond any water meter (a DN15 tops out at 3.125 m³/h, a DN150
+at about 300 m³/h).
+
+| Fact | Value |
+| --- | --- |
+| The 12 jumps above 100 m³/h | +180 m³ to +171,504 m³ in 1–29 hours; consumption after the jump equal to before (17,895 → 17,858 l/day, 1,280 → 1,277 l/day), so not a leak; 5 of exact round size (+1,000 or +3,000 m³ plus the hours' real use); 2 come back down by the same amount after 77 and 213 days (a register offset carried for months); none on a flagged transducer. List for Smart Metering: `data/exports/large_rises.csv` |
+| Meters by usual daily consumption (median day) | 16,070 under 0.5 m³, 1,785 at 0.5–2, 316 at 2–10, 29 above 10 m³ |
+| Intervals above 3.125 m³/h, against both neighbouring intervals | 871: 714 under 2× (sustained: big meters at work, on 33 meters), 56 at 2–5×, 22 at 5–20×, 6 at 20–100×, 73 above 100× (isolated) |
+| A flat cap at 3.125 m³/h / 20 m³/h | marks 871 / 24 intervals; 9 / 1 of the 29 meters above 10 m³/day |
+| Above 3.125 m³/h and 20× / 50× / 100× both neighbours | marks 79 / 76 / 73 intervals on about 75 meters, 1 of them above 10 m³/day; all 12 jumps caught by every variant |
+| Starting a segment at each marked rise | 76 new breaks; 61 meters would lose their single segment |
+
 Timestamps are Europe/Rome local time (see `../architecture.md`, constraints).
 
 ## Interfaces and data contracts
@@ -82,10 +97,10 @@ def daily_min_flow(readings: LazyFrame[Readings]) -> LazyFrame[DailyMinFlow]
 
 | Schema | Columns |
 | --- | --- |
-| `IndexSeries` | `meter_id`, `device_serial`, `measured_at` (datetime, Rome), `reading_type` (current or midnight), `index_l` (Int64, litres), `copies` (Int32, 1 for current readings), `segment` (Int32), `flagged` (bool) |
-| `MidnightIndex` | `meter_id`, `device_serial`, `day` (date of the midnight), `index_l` (Int64, litres), `copies` (Int32), `segment` (Int32), `flagged` (bool) |
-| `DailyConsumption` | `meter_id`, `day`, `consumption_l` (Int64), `spread_days` (Int16, 1 = no gap), `day_hours` (Int8: 23, 24 or 25), `decrease` (bool), `flagged` (bool) |
-| `IntervalFlow` | `meter_id`, `start`, `end` (datetimes, Rome), `litres` (Int64), `hours` (Float64), `flow_l_h` (Float64), `flagged` (bool) |
+| `IndexSeries` | `meter_id`, `device_serial`, `measured_at` (datetime, Rome), `reading_type` (current or midnight), `index_l` (Int64, litres), `copies` (Int32, 1 for current readings), `segment` (Int32, a new one at each serial change), `flagged` (bool), `step` (bool, *steps*) |
+| `MidnightIndex` | `meter_id`, `device_serial`, `day` (date of the midnight), `index_l` (Int64, litres), `copies` (Int32), `segment` (Int32), `flagged` (bool), `step` (bool: a register step since the previous midnight, *steps*) |
+| `DailyConsumption` | `meter_id`, `day`, `consumption_l` (Int64), `spread_days` (Int16, 1 = no gap), `day_hours` (Int8: 23, 24 or 25), `decrease` (bool), `flagged` (bool), `step` (bool, *steps*) |
+| `IntervalFlow` | `meter_id`, `start`, `end` (datetimes, Rome), `litres` (Int64), `hours` (Float64), `flow_l_h` (Float64), `flagged` (bool), `step` (bool, *steps*) |
 | `NightInterval` | `meter_id`, `day`, `litres` (Int64), `window_hours` (Int8: 2, 3 or 4), `implausible` (bool) |
 | `DailyMinFlow` | `meter_id`, `day`, `min_flow_l_h` (Float64), `readings` (Int32) |
 | `Rejected` | `meter_id`, `reading_type`, `measured_at`, `value`, `reason` (enum below) |
@@ -117,15 +132,17 @@ in this order:
 3. **Overlapping transducers: keep the one that continues.** On days when two serials report the same
    midnight (two different counts, not copies), the serial seen last in the meter's history is kept and
    the other's readings, current readings included, are rejected (`SERIAL_OVERLAP`).
-4. **A change of device serial starts a new segment.** The serial identifies Smart Metering's
-   transducer, the meter id the water meter; a serial change is a transducer swap on the same meter.
-   The index is still not continuous across the 451 changes in the data (the new transducer starts from
-   its own count), so no consumption is computed across them.
+4. **A change of device serial starts a new segment, and nothing else does** (*steps*). The serial
+   identifies Smart Metering's transducer, the meter id the water meter; a serial change is a
+   transducer swap on the same meter. The index is still not continuous across the 451 changes in
+   the data (the new transducer starts from its own count), so no consumption is computed across
+   them. A meter keeps one history per transducer, which is what a detector's baseline needs.
 5. **Current readings less than 1 hour after the previous kept current reading are skipped**
    (`TOO_CLOSE`), before the drop rule: readings minutes apart carry the largest drops in the data
    (90th percentile 24 m³), and with a 1-litre resolution they say nothing about flow.
-6. **Drops are resolved** (`OUTLIER`, `AMBIGUOUS`, `PENDING`, or a new segment), below.
-7. **Transducers are flagged** for quality, below.
+6. **Drops are resolved** (`OUTLIER`, `AMBIGUOUS`, `PENDING`, or marked as a register step), below.
+7. **Register steps are marked** (`step`), below (*steps*).
+8. **Transducers are flagged** for quality, below.
 
 #### Running on the whole history
 
@@ -165,8 +182,9 @@ The rule walks each transducer's series in time order and compares every reading
   around it: 100.000, 100.100, 100.080, 100.300 rejects both 100.100 and 100.080. With current
   readings between the midnights the counts differ and only the wrong reading goes.
 - **No valid fix: the drop is persistent.** If it is **50 litres or less** it is kept as a decrease
-  (`decrease = true` on that day; no break). If it is **more than 50 litres** the reading starts a new
-  segment, as an index reset.
+  (`decrease = true` on that day). If it is **more than 50 litres** the reading is kept and marked
+  as a **register step** (*steps*: it used to start a new segment, as an index reset). Either way
+  the series goes on in the same segment.
 - **Rises are never touched.** The rule acts only on a reading below the reference, so a leak (the
   index climbing faster, and staying up) is never rejected, whatever the size of its jump. What can be
   rejected is a high value that the meter itself takes back afterwards, which is not water that
@@ -183,8 +201,46 @@ readings, decides them.
 
 H = 7 days resolves 86% of drops (2 days would resolve 72%; the curve flattens after a week) and
 costs a wait only on transducers with a drop actually pending. D = 50 l keeps the small persistent
-drops of near-idle meters as decreases instead of breaking their series into segments: with H = 7
-days about 218 drops are kept as decreases and 158 start a segment.
+drops of near-idle meters as plain decreases: with H = 7 days about 218 drops are kept as decreases
+and 158 are register steps.
+
+#### Register steps (*steps*)
+
+A **register step** is a jump of the index that is not water: the register moves by an amount that
+no flow through the meter explains. Every bad measurement that the meter does not take back is
+handled the same way: the reading is **kept, its value untouched, and marked `step`**; the series
+stays in its segment. (Readings the meter does take back within 7 days are still rejected by the
+drop rule: they break nothing and the volume is conserved across them.)
+
+- **Down:** a persistent drop of more than 50 l (*Drops*).
+- **Up:** a reading that closes an interval, from the previous kept reading of either type, whose
+  flow is above **3,125 l/h** (Q4 of a DN15, the usual domestic size) **and more than 50 times the
+  flow of both neighbouring intervals**. An interval shorter than one hour counts as one hour, the
+  resolution below which a current reading says nothing about flow (step 5).
+
+Why this rule, without meter sizes (which Aset may never provide): a leak raises the flow and keeps
+it raised, so its neighbouring intervals are high too and it is never marked, whatever its size; a
+big meter at work has high neighbours for the same reason. Only an interval that is huge against the
+meter's own behaviour on both sides is marked, and on a domestic meter above 3.125 m³/h it cannot
+be water at all. Measured on the extraction (facts above), the ratio barely matters (20× to 100×
+mark 79 to 73 intervals) because almost nothing lies between sustained and isolated, and a flat cap
+would mark a third of the meters above 10 m³ a day. The blind spot: a one-off event on a large meter
+lasting a single interval between two quiet ones; it is marked, and stays visible as a step.
+
+The step changes no value. It is carried to `MidnightIndex` (a step since the previous midnight),
+`DailyConsumption` (the day, or every day of a spread gap, whose consumption holds the step) and
+`IntervalFlow` (a step inside the interval). The phantom volume therefore stays in the raw series:
+the detector excludes step days from its band and from scoring (#10), and anything that sums
+consumption (reports, thesis totals) must skip them too. A permanent offset touches only that one
+day, because consumption after the step is the same as before.
+
+**Known limitation, accepted (2026-11-14).** The end of a long dip is not marked: when a persistent
+drop comes back to its earlier level after more than 7 days, the rise back is usually slower than
+3.125 m³/h and its day carries the phantom volume unmarked. On the extraction 104 of the 148
+persistent drops come back later, 98 of them that way: 98 days in 3.75 years on 18,214 meters. It
+is not new (before, the rise landed unmarked at the start of a new segment). Two fixes were set
+aside: a third rule matching each return to its drop (rules piling up for a small sample), and a
+30-day window H, which would make the last 30 days of every series provisional.
 
 #### Transducer flag
 
@@ -202,7 +258,8 @@ the interval). What a detector does with it is the detector's decision (see non-
 
 ### Midnight index (#6)
 
-The midnight readings of the index series, one row per meter and day, with their segment and flag.
+The midnight readings of the index series, one row per meter and day, with their segment and flag,
+and `step` when a register step happened since the previous midnight of the segment (*steps*).
 
 ### Daily consumption (#6)
 
@@ -216,8 +273,12 @@ The midnight readings of the index series, one row per meter and day, with their
   days from the band and judges a gap on its total (#10).
 - **Decreases are kept as they are** with `decrease = true`, not clipped to zero, so that sums stay
   exact: resolution noise of up to 10 l per step, and persistent drops of up to 50 l (*revised*).
-- **No upper cap.** Non-domestic meters legitimately reach tens of m³ a day; implausible values are a
-  detector concern once meter class is known.
+- **Register steps are marked, not removed** (*steps*): a day whose consumption holds a step, or
+  every day of a spread gap that holds one, has `step = true`, with the raw difference as its
+  consumption. A large persistent drop therefore shows as one negative day with `step` and
+  `decrease`, no longer as the end of a segment.
+- **No upper cap.** Non-domestic meters legitimately reach tens of m³ a day; isolated jumps are marked
+  as register steps, and other implausible values are a detector concern once meter class is known.
 
 ### Interval flow (#7)
 
@@ -226,6 +287,8 @@ The midnight readings of the index series, one row per meter and day, with their
 - Readings less than 1 hour apart are already skipped in the index series (`TOO_CLOSE`): with a
   1-litre resolution a 3-minute interval moves by 20 l/h per litre. The interval runs to the next
   kept reading. Negative values and drops are resolved there too (*revised*).
+- `step` is true when a register step lies inside the interval (*steps*): the reading that carries it
+  may be a midnight between the two current readings.
 
 ### Night interval (#8)
 
@@ -271,10 +334,11 @@ With the drop rule (revision of 2026-11-06), on the whole 2026-10-15 extraction 
 | --- | --- |
 | Clean midnights (meters) | 15,315,564 (18,212) |
 | Conflicting midnights settled by current readings | 1,462 of 1,766 (83%) |
-| Daily consumption rows | 16,042,243, of which 953,633 spread (5.9%) and 21,077 small decreases |
+| Daily consumption rows | 16,043,522, of which 954,824 spread (6.0%) and 22,348 decreases (small ones and the days of persistent drops) |
 | Days of 23 / 25 hours | 44,636 / 35,428 |
-| Meters with 1 / 2 / 3+ segments | 17,739 / 407 / 66 |
-| Flagged transducers (meters) | 92 of 18,678 (91); 13,972 flagged days |
+| Meters with 1 / 2 / 3+ segments (distinct segments per meter) | 17,774 / 330 / 110; were 17,696 / 386 / 132 when persistent drops started a segment |
+| Register steps (*steps*) | 235 readings on 160 meters: 148 persistent drops, 87 isolated rises; 1,423 step days (a step in a long gap marks every spread day) |
+| Flagged transducers (meters) | 92 of 18,678 (91); 14,127 flagged days |
 | Conservation per meter | exact for every meter |
 | Run time, whole history (real-data tests, runtime settings of the decision log) | Batches sized to the machine: 2 on Marco's laptop (15.3 GB, ~9.7 GB free); both real-data tests 63 s, peak 7.8 GB RAM (10.6 GB committed), no paging. Same profile with 1, 2 and 4 batches: 45, 49 and 49 s, `index_series` at 7.1, 5.5 and 4.4 GB RAM: the batch count changes memory, not speed. Was 7.5 minutes and 19.1 GB committed on 2026-11-13 |
 
@@ -287,11 +351,11 @@ instead of starting segments.
 
 | Measure | Value |
 | --- | --- |
-| Intervals (meters) | 27,720,066 (18,200) |
+| Intervals (meters) | 27,720,197 (18,200); 27,720,066 when persistent drops started a segment |
 | Hours per interval | median 10.3; 1st percentile 1.5, 99th 70.2; 259,565 over 3 days, 43 over a year |
 | Flow | median 8.6 l/h, 99th percentile 222 l/h, 99.99th 2,067 l/h |
-| Intervals with a small decrease (negative litres) | 25,931; lowest flow −19.7 l/h |
-| Flagged intervals | 20,031 |
+| Intervals with a decrease (negative litres) | 26,057 |
+| Flagged intervals / with a register step | 20,084 / 214 |
 | Flow above 3,125 l/h (Q4 of a DN15 meter) / above 100 m³/h | 871 on 117 meters / 12 on 12 meters |
 | Conservation per segment | exact: interval litres add up to the span of the current readings |
 | Run time, from the index series | about 4 seconds |
@@ -299,8 +363,8 @@ instead of starting segments.
 The 12 intervals above 100 m³/h are permanent jumps up, mostly of round sizes (+1,000, +3,000,
 +30,010, +120,706, +171,504 m³), the rising counterpart of the large drops sent to Smart Metering.
 Rises are never rejected (see *Drops*), so they reach the series as they are; 10 of the 12 also
-show as a day above 100 m³ in daily consumption (232 such days on 37 meters). Plausibility limits
-wait for meter class (open questions).
+show as a day above 100 m³ in daily consumption (232 such days on 37 meters). They are now marked as
+register steps (*steps*), with the other isolated rises.
 
 ## Alternatives considered
 
@@ -321,6 +385,9 @@ wait for meter class (open questions).
 | H = 2 days | Resolves 72% of drops instead of 86%; about 280 segments instead of 158 |
 | Every persistent drop starts a segment (D = 10 l) | Breaks the series of near-idle meters into segments for drops of a few tens of litres |
 | Flag a transducer on its first drop, or on lifetime counts | 216 transducers have a single drop; a lifetime count never clears after a repair |
+| Start a new segment at every register step, up or down (as persistent drops did until 2026-11-14) | Cuts a meter's history in two over a register glitch: 76 more breaks, 61 meters losing their single segment; the detector's baseline wants one history per transducer |
+| Subtract a step from the later readings (offset correction) | One segment and no phantom volume, but a long spike (up, then down by the same amount months later) would need matching both steps, or the correction creates a false drop; much more logic for about 80 cases a year |
+| A flat cap on flow (3.125 or 20 m³/h) | Either marks big meters at work (9 of the 29 above 10 m³/day at 3.125 m³/h) or misses the smaller steps (only 24 intervals above 20 m³/h) |
 | Cap the walk by a number of readings instead of a time | Current readings are irregular (median 10 h, 1st percentile 3 minutes); a time span means the same on every meter |
 
 ## Testing
@@ -337,9 +404,14 @@ wait for meter class (open questions).
   current reading between two midnights; the same midnight dip without current readings is an
   ambiguous pair (`AMBIGUOUS`); an ambiguous current–midnight pair rejects the current reading; a dip of 3 readings
   over 3 days rejected together; a dip back after 8 days is persistent; a persistent 30 l drop kept as
-  a decrease; a persistent 600 l drop starts a segment; current readings 3 minutes apart skipped before
+  a decrease; a persistent 600 l drop is a register step in the same segment; current readings 3 minutes apart skipped before
   the check; a drop near the end is `PENDING` and resolved when later readings arrive; the flag turns
   on at the third drop event in 90 days and off once fewer than 3 remain.
+- **Synthetic, register steps (*steps*):** an isolated jump of 3,000 m³ is a step, its interval and
+  its day are marked and the segment goes on; a sustained high flow (a leak, a big meter at work) is
+  never marked; a jump under 3.125 m³/h is not marked; a jump landing on a midnight between two
+  current readings marks the interval and the day it falls in; a step inside a gap marks every spread
+  day; readings minutes apart do not make a 1-litre change a step.
 - **Properties (Hypothesis):** conservation (sum of daily consumption in a segment equals the index
   difference between its first and last midnight); extra consistent copies never change the result;
   fixed and variable redundancy give identical results; meter independence; no lookahead (removing
@@ -355,6 +427,8 @@ wait for meter class (open questions).
 | Meter size and class (domestic, non-domestic), to set plausibility limits per meter | Aset (open points #21, #25) |
 | Why do 13 meters have two transducers active for months or years (e.g. 1830042077, 2330023164 with serials 190218 and 190219)? | Smart Metering (examples sent 2026-11-03) |
 | What are the 37 drops above 5 m³ that do not come back (hand corrections, a change of litres per pulse, a register rollover)? List of 2026-11-06 | Smart Metering |
+| What are the 12 rises above 100 m³/h (exact +1,000 and +3,000 m³ steps: transducer aligned to the dial at installation or service?) List `data/exports/large_rises.csv`, 2026-11-14, to send | Smart Metering |
+| A change of litres per pulse (one drop is an exact factor of 10) changes the scale of consumption after the step; marking the step day does not cover that | Marco, with Smart Metering's answer |
 | On a tie between dip and spike fix, would preferring the side the series comes back to (1100, 6100, 1200, 6200: reject 1200) be right more often than `AMBIGUOUS`? To measure against current readings in the implementation | Marco |
 | Do small decreases (each 10 l or less) add up to a large one over time? Not caught by the drop rule; to measure in the implementation | Marco |
 | At what time is the daily file published? Egeria needs it early enough to finish before 07:30 (see `../architecture.md`, quality requirements) | Smart Metering (open point #11) |
