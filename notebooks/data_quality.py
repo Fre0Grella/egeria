@@ -137,7 +137,7 @@ def _(
         for _name, _chart in charts(tables).items():
             _chart.save(tables_dir / f"{_name}.svg")
         (report_dir / "data_quality.md").write_text(
-            quality_report.markdown(tables, figures="data_quality"), encoding="utf-8"
+            quality_report.markdown(tables, figures="data_quality"), encoding="utf-8", newline="\n"
         )
     else:
         tables = quality_report.read(tables_dir)
