@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 
 import dataframely as dy
@@ -11,9 +11,11 @@ from hypothesis import strategies as st
 from egeria.core.consumption import (
     batches_for,
     daily_consumption,
+    daily_min_flow,
     index_series,
     interval_flow,
     midnight_index,
+    night_interval,
 )
 from egeria.core.readings import TIME_ZONE, Readings
 
@@ -641,3 +643,88 @@ def test_interval_flow_is_conserved(steps: list[tuple[int, int]]) -> None:
     assert flow.height == len(steps)
     assert flow["litres"].sum() == litres - 100_000
     assert flow["hours"].sum() == pytest.approx((at - points[0][0]).total_seconds() / 3600)
+
+
+# Night interval and daily minimum flow (#8) ---------------------------------------------------
+
+NIGHT, MIN_FLOW = "night_interval", "min_flow"
+
+
+def nights(rows: list[Row]) -> tuple[pl.DataFrame, pl.DataFrame]:
+    li, rejected = night_interval(readings(rows))
+    return li.collect(), rejected.collect()
+
+
+def night(on: date, litres: float, meter: str = "A") -> Row:
+    return (meter, "S", NIGHT, datetime.combine(on, time(5)), litres)
+
+
+def test_night_interval_is_one_value_per_day() -> None:
+    li, rejected = nights([night(date(2026, 3, 1), 0.0), night(date(2026, 3, 2), 120.0)])
+
+    assert rejected.is_empty()
+    assert li.select("day", "litres", "window_hours", "implausible").rows() == [
+        (date(2026, 3, 1), 0, 3, False),
+        (date(2026, 3, 2), 120, 3, False),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("on", "hours"),
+    [(date(2026, 3, 29), 2), (date(2026, 10, 25), 4), (date(2026, 6, 1), 3)],
+)
+def test_night_window_follows_clock_changes(on: date, hours: int) -> None:
+    li, _ = nights([night(on, 10.0)])
+
+    assert li["window_hours"].item() == hours
+
+
+def test_overflowing_night_value_is_rejected() -> None:
+    li, rejected = nights([night(date(2026, 3, 1), 32_768.0), night(date(2026, 3, 2), 32_767.0)])
+
+    assert li["litres"].to_list() == [32_767]
+    assert rejections(rejected) == [("night_interval", 32_768.0, "overflow")]
+
+
+@pytest.mark.parametrize(
+    ("on", "litres", "implausible"),
+    [
+        (date(2026, 6, 1), 9_375.0, False),  # 3 hours at 3,125 l/h
+        (date(2026, 6, 1), 9_376.0, True),
+        (date(2026, 10, 25), 12_000.0, False),  # a 4-hour night allows 12,500 l
+        (date(2026, 3, 29), 7_000.0, True),  # a 2-hour night allows 6,250 l
+    ],
+)
+def test_implausible_night_volume_follows_the_window(
+    on: date, litres: float, implausible: bool
+) -> None:
+    li, _ = nights([night(on, litres)])
+
+    assert li["implausible"].item() is implausible
+
+
+def min_flows(rows: list[Row]) -> pl.DataFrame:
+    return daily_min_flow(readings(rows)).collect().sort("meter_id", "day")
+
+
+def test_daily_min_flow_is_the_lowest_reading_of_the_day() -> None:
+    rows = [("A", "S", MIN_FLOW, day(0, h), v) for h, v in [(6, 12.0), (14, 3.0), (22, 5.0)]]
+    rows += [("A", "S", MIN_FLOW, day(1, 6), 0.0)]
+
+    assert min_flows(rows).select("day", "min_flow_l_h", "readings").rows() == [
+        (date(2026, 3, 1), 3.0, 3),
+        (date(2026, 3, 2), 0.0, 1),
+    ]
+
+
+def test_resent_copies_count_once_and_disagreeing_ones_join_the_minimum() -> None:
+    rows = [("A", "S", MIN_FLOW, day(0, 6), v) for v in (8.0, 8.0, 2.0)]
+    rows += [("A", "S", MIN_FLOW, day(0, 14), 5.0)]
+
+    assert min_flows(rows).select("min_flow_l_h", "readings").rows() == [(2.0, 2)]
+
+
+def test_min_flow_on_a_swap_day_is_over_both_serials() -> None:
+    rows = [("A", "S", MIN_FLOW, day(0, 6), 4.0), ("A", "T", MIN_FLOW, day(0, 14), 0.0)]
+
+    assert min_flows(rows).select("min_flow_l_h", "readings").rows() == [(0.0, 2)]

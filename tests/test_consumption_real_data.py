@@ -1,4 +1,4 @@
-"""Index series, midnight index, daily consumption and interval flow, 2026-10-15 extraction.
+"""Consumption series on the whole 2026-10-15 extraction: index to night and minimum flow.
 
 Counts change when Smart Metering's regenerated extraction arrives. Pinned with the drop rule on
 2026-11-13 and with register steps on 2026-11-14 (docs/design/consumption.md, Results).
@@ -13,11 +13,14 @@ import pytest
 from egeria.adapters.extraction import count_readings, load_readings
 from egeria.adapters.runtime import available_memory, memory_share
 from egeria.core.consumption import (
+    INDEX_TOLERANCE_L,
     batches_for,
     daily_consumption,
+    daily_min_flow,
     index_series,
     interval_flow,
     midnight_index,
+    night_interval,
 )
 
 pytestmark = pytest.mark.real_data
@@ -124,3 +127,34 @@ def test_whole_history(readings_dir: Path) -> None:
         "steps": 214,
         "litres": span_total.item(),
     }
+
+    # Night interval and daily minimum flow (#8). Collected first: three fast outputs of one scan.
+    del series, rejected, index
+    li_lf, overflow_lf = night_interval(readings)
+    li, lmin, overflow = pl.collect_all([li_lf, daily_min_flow(readings), overflow_lf])
+    assert (li.height, li["implausible"].sum(), overflow.height) == (13_532_245, 37, 39)
+    assert (lmin.height, lmin["readings"].sum()) == (10_447_419, 21_698_757)
+    # Consistency with daily consumption, on days without a gap or a register step: at least 99%.
+    days = daily.lazy().filter((pl.col("spread_days") == 1) & ~pl.col("step"))
+    on = ["meter_id", "day"]
+    shares = pl.collect_all(
+        [
+            li.lazy().join(days, on=on).select(pl.col("litres").le(pl.col("consumption_l")).mean()),
+            lmin.lazy()
+            .join(days, on=on)
+            .select((pl.col("min_flow_l_h") * 24).le(pl.col("consumption_l")).mean()),
+            # Li counts whole litres: within the 10-litre resolution tolerance of every index check
+            # (strictly, 98.99% of days; half of the rest by 1-3 litres).
+            lmin.lazy()
+            .join(li.lazy(), on=on)
+            .select(
+                (pl.col("min_flow_l_h") * pl.col("window_hours"))
+                .le(pl.col("litres") + INDEX_TOLERANCE_L)
+                .mean()
+            ),
+        ]
+    )
+    li_le_daily, lmin_day_le_daily, lmin_night_le_li = (share.item() for share in shares)
+    print(f"Li <= daily {li_le_daily:.4%}, Lmin x 24 <= daily {lmin_day_le_daily:.4%}, "
+          f"Lmin x window <= Li + 10 l {lmin_night_le_li:.4%}")  # fmt: skip
+    assert min(li_le_daily, lmin_day_le_daily, lmin_night_le_li) >= 0.99
