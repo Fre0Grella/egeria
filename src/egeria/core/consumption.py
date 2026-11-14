@@ -1,5 +1,6 @@
 """Index series, midnight index and daily consumption (docs/design/consumption.md)."""
 
+import math
 from bisect import bisect_right
 
 import dataframely as dy
@@ -21,9 +22,16 @@ PERSISTENT_DECREASE_L = 50
 # A transducer is flagged with at least FLAG_DROPS drop events in the trailing FLAG_WINDOW.
 FLAG_DROPS = 3
 FLAG_WINDOW_US = 90 * 86_400 * 10**6
+# Working memory of the index series per reading, measured on the whole extraction (2026-11-14):
+# one pass over 78.9 M readings used about 6 GB above the Python process.
+BYTES_PER_READING = 80
+# Default share of the memory available at the start that one batch may use; the rest is left to
+# the caller's own frames. A machine dedicated to these runs can use more (`share`).
+MEMORY_SHARE = 0.5
 
 METER = "meter_id"
 CURRENT, MIDNIGHT = ReadingType.CURRENT.value, ReadingType.MIDNIGHT.value
+KIND = pl.Enum([CURRENT, MIDNIGHT])  # same order as the strings, so sorts are unchanged
 
 
 class IndexSeries(dy.Schema):
@@ -78,39 +86,32 @@ def _rejected(
     )
 
 
-def _bracketing_currents(readings: pl.LazyFrame) -> pl.LazyFrame:
-    """Valid current readings in litres, sorted for as-of joins."""
-    return (
-        readings.filter((pl.col("reading_type") == CURRENT) & (pl.col("value") >= 0))
-        .select(
-            METER,
-            "device_serial",
-            pl.col("measured_at").alias("at"),
-            _litres(pl.col("value")).alias("current_l"),
-        )
-        .sort("at")
-    )
-
-
 def _settle_copies(
-    midnights: pl.LazyFrame, readings: pl.LazyFrame
-) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+    stats: pl.DataFrame, midnights: pl.LazyFrame, currents: pl.LazyFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
     """One value per (meter, serial, midnight): equal copies merge; disagreeing copies are settled
-    by the current readings around midnight, or the midnight is dropped."""
-    key = [METER, "device_serial", "measured_at"]
-    copies = midnights.with_columns(
-        index_l=_litres(pl.col("value")),
-        copies=pl.len().over(key).cast(pl.Int32),
-        distinct=pl.col("value").n_unique().over(key),
-    )
-    agreed = copies.filter(pl.col("distinct") == 1).unique(key, keep="first")
-    disputed = copies.filter(pl.col("distinct") > 1)
+    by the current readings around midnight, or the midnight is dropped (settled, rejected).
 
-    currents = _bracketing_currents(readings)
+    `stats` has one row per midnight with its copy count and lowest and highest value. Only the
+    few disputed midnights are read again, with the current readings of their transducers.
+    """
+    key = [METER, "device_serial", "measured_at"]
+    disputed = stats.filter(pl.col("value") != pl.col("highest")).select(*key, "copies")
+    pairs = disputed.select(METER, "device_serial").unique()
+    # Phase 2 (CLAUDE.md, rule 5): stream the copies and current readings against the small keys.
+    copies, around = pl.collect_all(
+        [
+            midnights.join(disputed.lazy(), on=key)
+            .with_columns(index_l=_litres(pl.col("value")))
+            .sort("measured_at"),
+            currents.join(pairs.lazy(), on=[METER, "device_serial"], how="semi")
+            .select(METER, "device_serial", pl.col("measured_at").alias("at"), "index_l")
+            .sort("at"),
+        ]
+    )
     bracketed = (
-        disputed.sort("measured_at")
-        .join_asof(
-            currents.rename({"current_l": "before_l"}),
+        copies.join_asof(
+            around.rename({"index_l": "before_l"}),
             left_on="measured_at",
             right_on="at",
             by=[METER, "device_serial"],
@@ -121,13 +122,12 @@ def _settle_copies(
         )
         .drop("at")
         .join_asof(
-            currents.rename({"current_l": "after_l"}),
+            around.rename({"index_l": "after_l"}),
             left_on="measured_at",
             right_on="at",
             by=[METER, "device_serial"],
             strategy="forward",
             tolerance=BRACKET_WINDOW,
-            # Both sides are sorted by time, hence within every meter and serial too.
             check_sortedness=False,
         )
         .drop("at")
@@ -142,23 +142,40 @@ def _settle_copies(
         .with_columns(fitting=pl.col("index_l").filter(pl.col("fits")).n_unique().over(key))
     )
     chosen = pl.col("fits") & (pl.col("fitting") == 1)
-    settled = bracketed.filter(chosen).unique(key, keep="first")
-    lost = bracketed.filter(~chosen)
     columns = [*key, "value", "index_l", "copies"]
-    return pl.concat([agreed.select(columns), settled.select(columns)]), lost
-
-
-def _keep_continuing_serial(index: pl.LazyFrame) -> tuple[pl.LazyFrame, pl.LazyFrame]:
-    """Where two transducers report the same midnight, keep the one seen last for the meter."""
-    ranked = index.with_columns(
-        last_seen=pl.col("measured_at").max().over(METER, "device_serial"),
-        seen=pl.len().over(METER, "device_serial"),
-    ).with_columns(
-        rank=pl.struct(pl.col("last_seen"), pl.col("seen"), pl.col("device_serial"))
-        .rank("ordinal", descending=True)
-        .over(METER, "measured_at")
+    agreed = stats.filter(pl.col("value") == pl.col("highest")).with_columns(
+        index_l=_litres(pl.col("value"))
     )
-    return ranked.filter(pl.col("rank") == 1), ranked.filter(pl.col("rank") > 1)
+    settled = pl.concat(
+        [agreed.select(columns), bracketed.filter(chosen).unique(key, keep="first").select(columns)]
+    )
+    return settled, bracketed.filter(~chosen)
+
+
+def _keep_continuing_serial(index: pl.DataFrame) -> tuple[pl.LazyFrame, pl.DataFrame]:
+    """Where two transducers report the same midnight, keep the one seen last for the meter
+    (kept, rejected). Only the few midnights reported by more than one transducer are ranked."""
+    columns = index.columns
+    marked = index.with_columns(shared=pl.struct(METER, "measured_at").is_duplicated())
+    seen = index.group_by(METER, "device_serial").agg(
+        last_seen=pl.col("measured_at").max(), seen=pl.len()
+    )
+    ranked = (
+        marked.filter("shared")
+        .join(seen, on=[METER, "device_serial"])
+        .with_columns(
+            rank=pl.struct(pl.col("last_seen"), pl.col("seen"), pl.col("device_serial"))
+            .rank("ordinal", descending=True)
+            .over(METER, "measured_at")
+        )
+    )
+    kept = pl.concat(
+        [
+            marked.lazy().filter(~pl.col("shared")).select(columns),
+            ranked.lazy().filter(pl.col("rank") == 1).select(columns),
+        ]
+    )
+    return kept, ranked.filter(pl.col("rank") > 1).select(columns)
 
 
 def _too_close(series: pl.DataFrame) -> list[int]:
@@ -267,32 +284,26 @@ def _flags(t: list[int], events: list[int]) -> list[bool]:
     ]
 
 
-def _resolve_drops(series: pl.DataFrame) -> pl.DataFrame:
-    """Add `reason` (null when kept), `reset` and `flagged` to the merged series."""
-    frame = (
-        series.sort(METER, "device_serial", "measured_at", "reading_type")
-        .with_row_index("row")
-        .with_columns(
-            transducer=(
-                (pl.col(METER) != pl.col(METER).shift(1))
-                | (pl.col("device_serial") != pl.col("device_serial").shift(1))
-            )
-            .fill_null(True)
-            .cum_sum(),
-            t=pl.col("measured_at").dt.epoch("us"),
-            midnight=pl.col("reading_type") == MIDNIGHT,
-        )
-    )
-    too_close = _too_close(frame)
-    live = frame.filter(~pl.col("row").is_in(too_close)).with_columns(
+def _resolve_drops(walk: pl.DataFrame) -> list[pl.Series]:
+    """`reason` (null when kept), `reset` and `flagged` for each row of the walk input, which is
+    sorted by transducer, time and reading type."""
+    narrow = walk.select(
+        pl.col("tid").alias("transducer"),
+        t=pl.col("measured_at").dt.epoch("us"),
+        index_l=pl.col("index_l"),
+        midnight=pl.col("reading_type") == MIDNIGHT,
+    ).with_row_index("row")
+    too_close = _too_close(narrow)
+    live = narrow.filter(~pl.col("row").is_in(too_close)).with_columns(
         event=(
             (pl.col("index_l").shift(1) - pl.col("index_l") > INDEX_TOLERANCE_L)
             & (pl.col("transducer") == pl.col("transducer").shift(1))
         ).fill_null(False)
     )
+    del narrow
     troubled = live.filter(pl.col("event"))["transducer"].unique()
 
-    reasons: list[tuple[int, str]] = [(row, RejectReason.TOO_CLOSE.value) for row in too_close]
+    reasons: dict[int, str] = dict.fromkeys(too_close, RejectReason.TOO_CLOSE.value)
     resets: list[int] = []
     flagged: list[int] = []
     for group in live.filter(pl.col("transducer").is_in(troubled.implode())).partition_by(
@@ -301,92 +312,192 @@ def _resolve_drops(series: pl.DataFrame) -> pl.DataFrame:
         rows: list[int] = group["row"].to_list()
         t: list[int] = group["t"].to_list()
         rejected, starts = _walk(t, group["index_l"].to_list(), group["midnight"].to_list())
-        reasons += [(rows[m], reason) for m, reason in rejected.items()]
+        reasons.update((rows[m], reason) for m, reason in rejected.items())
         resets += [rows[m] for m in starts]
-        events = group.filter("event")["t"].to_list()
+        events = [x for x, on in zip(t, group["event"].to_list(), strict=True) if on]
         flagged += [row for row, on in zip(rows, _flags(t, events), strict=True) if on]
 
-    outcome = pl.DataFrame(reasons, schema={"row": pl.UInt32, "reason": pl.String}, orient="row")
-    return frame.join(outcome, on="row", how="left").with_columns(
-        reset=pl.col("row").is_in(resets),
-        flagged=pl.col("row").is_in(flagged),
-    )
+    n = walk.height
+    return [
+        pl.repeat(None, n, dtype=pl.String, eager=True)
+        .scatter(list(reasons), list(reasons.values()))
+        .alias("reason"),
+        pl.repeat(False, n, eager=True).scatter(resets, True).alias("reset"),
+        pl.repeat(False, n, eager=True).scatter(flagged, True).alias("flagged"),
+    ]
+
+
+def batches_for(readings: int, available_bytes: int, share: float = MEMORY_SHARE) -> int:
+    """Batches of meters for `index_series` so that one batch fits the machine it runs on.
+
+    `readings` is the size of the input (an upper bound is fine), `available_bytes` the memory
+    available when the run starts and `share` the part of it one batch may use. The result never
+    changes the output, only speed and memory.
+    """
+    if available_bytes <= 0:
+        raise ValueError(f"available memory must be positive, got {available_bytes}")
+    if not 0 < share <= 1:
+        raise ValueError(f"memory share must be in (0, 1], got {share}")
+    return max(1, math.ceil(readings * BYTES_PER_READING / (available_bytes * share)))
 
 
 def index_series(
-    readings: dy.LazyFrame[Readings],
+    readings: dy.LazyFrame[Readings], batches: int = 1
 ) -> tuple[dy.LazyFrame[IndexSeries], dy.LazyFrame[Rejected]]:
-    """Clean current and midnight readings together, and the readings left out with the reason."""
-    indices = readings.filter(pl.col("reading_type").is_in([CURRENT, MIDNIGHT]))
-    negative = indices.filter(pl.col("value") < 0)
-    valid = indices.filter(pl.col("value") >= 0)
+    """Clean current and midnight readings together, and the readings left out with the reason.
 
-    settled, conflicting = _settle_copies(
-        valid.filter(pl.col("reading_type") == MIDNIGHT), readings
+    Meters are independent, so with `batches` > 1 they are processed in that many contiguous
+    ranges of meter ids, one after the other: memory is bounded by a range, not by the whole
+    extraction (decision log, 2026-11-14). Ranges are concatenated in order, so the result is the
+    same whatever the number of batches.
+    """
+    if batches <= 1:
+        parts = [_index_batch(readings)]
+    else:
+        meters = readings.select(pl.col(METER).unique().sort()).collect().to_series()
+        n = meters.len()
+        bounds = [(i * n // batches, (i + 1) * n // batches) for i in range(batches)]
+        # Literal bounds: a bare string here would be read as a column name.
+        in_range = [
+            pl.col(METER).is_between(pl.lit(meters[a]), pl.lit(meters[b - 1]))
+            for a, b in bounds
+            if b > a
+        ]
+        parts = [_index_batch(readings.filter(meter_range)) for meter_range in in_range]
+    series = pl.concat([part[0] for part in parts])
+    rejected = pl.concat([part[1] for part in parts])
+    return (
+        IndexSeries.validate(series.lazy(), cast=True),
+        Rejected.validate(rejected.lazy(), cast=True),
     )
+
+
+def _index_batch(readings: pl.LazyFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Index series and rejected readings of the meters in `readings` (series, rejected).
+
+    Three streaming phases (CLAUDE.md, pipeline rule 5, exception): every join runs against a small
+    result already collected, so no branch waits on another fed by the same scan. 1: copy counts,
+    transducer ids and negatives; 2: disputed copies and overlaps; 3: the drop rule's input. The
+    drop rule is a walk in Python (rule 3, exception) on integer transducer ids, numbered in
+    (meter, serial) order so that sorting by id sorts like the strings, joined back at the end.
+    """
+    indices = readings.select(
+        METER, "device_serial", "reading_type", "measured_at", "value"
+    ).filter(pl.col("reading_type").is_in([CURRENT, MIDNIGHT]))
+    valid = indices.filter(pl.col("value") >= 0)
+    midnights = valid.filter(pl.col("reading_type") == MIDNIGHT).drop("reading_type")
+    currents = (
+        valid.filter(pl.col("reading_type") == CURRENT)
+        .drop("reading_type")
+        .with_columns(index_l=_litres(pl.col("value")), day=pl.col("measured_at").dt.date())
+    )
+    key = [METER, "device_serial", "measured_at"]
+
+    # Phase 1: aggregates and small frames, one streaming pass each.
+    stats, ids, negative = pl.collect_all(
+        [
+            midnights.group_by(key).agg(
+                copies=pl.len().cast(pl.Int32),
+                # Copies disagree when lowest and highest differ: two numbers per midnight,
+                # where counting distinct values would keep a set for each of 15 M midnights.
+                value=pl.col("value").min(),
+                highest=pl.col("value").max(),
+            ),
+            # Every transducer with a valid reading; ids follow (meter, serial) order.
+            valid.select(METER, "device_serial")
+            .unique()
+            .sort(METER, "device_serial")
+            .with_row_index("tid")
+            .with_columns(meter_rank=pl.col(METER).rank("dense")),
+            _rejected(indices.filter(pl.col("value") < 0), RejectReason.NEGATIVE),
+        ]
+    )
+
+    # Phase 2: settle the disputed copies, then the overlapping transducers.
+    settled, conflicting = _settle_copies(stats, midnights, currents)
+    del stats
     continuing, overlapping = _keep_continuing_serial(settled)
     # A transducer that loses a midnight to another loses its current readings of that day too.
+    by_day = [METER, "device_serial", "day"]
     lost_days = overlapping.select(
         METER, "device_serial", day=pl.col("measured_at").dt.date()
     ).unique()
-    by_day = [METER, "device_serial", "day"]
-    currents = valid.filter(pl.col("reading_type") == CURRENT).with_columns(
-        day=pl.col("measured_at").dt.date()
-    )
 
-    columns = [METER, "device_serial", "measured_at", "reading_type", "value", "index_l", "copies"]
+    # Phase 3: the drop rule's input, narrow and numeric, sorted in walking order.
+    columns = [METER, "device_serial", "measured_at", "reading_type", "index_l", "copies"]
     merged = pl.concat(
         [
-            continuing.with_columns(reading_type=pl.lit(MIDNIGHT)).select(columns),
-            currents.join(lost_days, on=by_day, how="anti")
-            .with_columns(
-                reading_type=pl.col("reading_type").cast(pl.String),
-                index_l=_litres(pl.col("value")),
-                copies=pl.lit(1, pl.Int32),
-            )
+            continuing.with_columns(reading_type=pl.lit(MIDNIGHT, KIND)).select(columns),
+            currents.join(lost_days.lazy(), on=by_day, how="anti")
+            .with_columns(reading_type=pl.lit(CURRENT, KIND), copies=pl.lit(1, pl.Int32))
             .select(columns),
         ]
     )
-    resolved = _resolve_drops(merged.collect()).lazy()
-
-    kept = (
-        resolved.filter(pl.col("reason").is_null())
-        .sort(METER, "measured_at", "device_serial", "reading_type")
-        .with_columns(
-            segment=(
-                (pl.col("device_serial") != pl.col("device_serial").shift(1).over(METER)).fill_null(
-                    True
-                )
-                | pl.col("reset")
-            )
-            .cum_sum()
-            .over(METER)
-            .cast(pl.Int32)
-            - 1
-        )
-    )
-    series = kept.select(
-        METER,
-        "device_serial",
-        "measured_at",
-        "reading_type",
-        "index_l",
-        "copies",
-        "segment",
-        "flagged",
-    )
-    rejected = pl.concat(
+    walk, lost = pl.collect_all(
         [
-            _rejected(negative, RejectReason.NEGATIVE),
-            _rejected(conflicting, RejectReason.CONFLICTING_COPY, MIDNIGHT),
-            _rejected(overlapping, RejectReason.SERIAL_OVERLAP, MIDNIGHT),
-            _rejected(currents.join(lost_days, on=by_day, how="semi"), RejectReason.SERIAL_OVERLAP),
-            resolved.filter(pl.col("reason").is_not_null()).select(
-                METER, "reading_type", "measured_at", "value", "reason"
+            merged.join(ids.lazy(), on=[METER, "device_serial"])
+            .select("tid", "meter_rank", "measured_at", "reading_type", "index_l", "copies")
+            .sort("tid", "measured_at", "reading_type"),
+            _rejected(
+                currents.join(lost_days.lazy(), on=by_day, how="semi"),
+                RejectReason.SERIAL_OVERLAP,
+                CURRENT,
             ),
         ]
     )
-    return IndexSeries.validate(series, cast=True), Rejected.validate(rejected, cast=True)
+    del settled, continuing
+
+    resolved = walk.with_columns(_resolve_drops(walk)).lazy()
+    names = ids.lazy().select("tid", METER, "device_serial")
+    series = (
+        resolved.filter(pl.col("reason").is_null())
+        .sort("meter_rank", "measured_at", "tid", "reading_type")
+        .with_columns(
+            segment=(
+                (pl.col("tid") != pl.col("tid").shift(1).over("meter_rank")).fill_null(True)
+                | pl.col("reset")
+            )
+            .cum_sum()
+            .over("meter_rank")
+            .cast(pl.Int32)
+            - 1
+        )
+        .join(names, on="tid", how="left", maintain_order="left")
+        .select(
+            METER,
+            "device_serial",
+            "measured_at",
+            "reading_type",
+            "index_l",
+            "copies",
+            "segment",
+            "flagged",
+        )
+    )
+    dropped = (
+        resolved.filter(pl.col("reason").is_not_null())
+        .join(names, on="tid", how="left", maintain_order="left")
+        .select(
+            METER,
+            pl.col("reading_type").cast(pl.String),
+            "measured_at",
+            # Values are whole litres; rounding removes the last-digit error of the division.
+            (pl.col("index_l") / 1000).round(3).alias("value"),
+            "reason",
+        )
+    )
+    rejected = pl.concat(
+        [
+            negative.lazy(),
+            _rejected(conflicting.lazy(), RejectReason.CONFLICTING_COPY, MIDNIGHT),
+            _rejected(overlapping.lazy(), RejectReason.SERIAL_OVERLAP, MIDNIGHT),
+            lost.lazy(),
+            dropped,
+        ]
+    )
+    # Collected here so that the batch's working frames are freed before the next batch.
+    series_df, rejected_df = pl.collect_all([series, rejected])
+    return series_df, rejected_df
 
 
 def midnight_index(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[MidnightIndex]:

@@ -20,6 +20,18 @@ READING_TYPES = {
 }
 
 
+# The files' own dtypes, given at scan time: a file with another layout fails here.
+FILE_SCHEMA = pl.Schema(
+    {
+        "DATA": pl.Datetime("us"),
+        "MATRICOLA": pl.String(),
+        "VALORE": pl.Float64(),
+        "TIPOLOGIA": pl.String(),
+        "SERIALE": pl.String(),
+    }
+)
+
+
 class ExtractionReadings(dy.Schema):
     """Columns of the extraction files, as delivered."""
 
@@ -45,9 +57,18 @@ def month_files(root: Path, start: date, end: date) -> list[Path]:
     return files
 
 
+def count_readings(root: Path, start: date, end: date) -> int:
+    """Readings in the months covering `start`..`end`, from the files' metadata (nothing decoded).
+
+    Whole months, so an upper bound of the period's readings: enough to size a run.
+    """
+    files = month_files(root, start, end)
+    return pl.scan_parquet(files, schema=FILE_SCHEMA).select(pl.len()).collect().item()
+
+
 def load_readings(root: Path, start: date, end: date) -> dy.LazyFrame[Readings]:
     """Readings measured from `start` to `end` (inclusive, local dates), validated lazily."""
-    raw = pl.scan_parquet(month_files(root, start, end)).filter(
+    raw = pl.scan_parquet(month_files(root, start, end), schema=FILE_SCHEMA).filter(
         pl.col("DATA").is_between(
             datetime.combine(start, time()),
             datetime.combine(end + timedelta(days=1), time()),
@@ -58,12 +79,16 @@ def load_readings(root: Path, start: date, end: date) -> dy.LazyFrame[Readings]:
     measured_at = pl.col("DATA").dt.replace_time_zone(
         TIME_ZONE, ambiguous="earliest", non_existent="raise"
     )
+    # Element-wise on purpose: `replace_strict` runs as a whole-column function in the streaming
+    # engine, which buffers the entire scan. TIPOLOGIA is validated above, so every value maps.
+    reading_type = pl.coalesce(
+        pl.when(pl.col("TIPOLOGIA") == raw_type).then(pl.lit(t.value))
+        for raw_type, t in READING_TYPES.items()
+    )
     canonical = raw.select(
         meter_id=pl.col("MATRICOLA"),
         device_serial=pl.col("SERIALE"),
-        reading_type=pl.col("TIPOLOGIA").replace_strict(
-            {raw_type: t.value for raw_type, t in READING_TYPES.items()}, return_dtype=pl.String
-        ),
+        reading_type=reading_type,
         measured_at=measured_at,
         value=pl.col("VALORE"),
     )

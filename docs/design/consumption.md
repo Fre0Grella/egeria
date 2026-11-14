@@ -70,7 +70,8 @@ All functions live in `egeria.core`, take and return dataframely-typed lazy fram
 `midnight_index` and `interval_flow` read, so every rejection is reported once.
 
 ```python
-def index_series(readings: LazyFrame[Readings]) -> tuple[LazyFrame[IndexSeries], LazyFrame[Rejected]]
+def batches_for(readings: int, available_bytes: int, share: float = 0.5) -> int
+def index_series(readings: LazyFrame[Readings], batches: int = 1) -> tuple[LazyFrame[IndexSeries], LazyFrame[Rejected]]
 def midnight_index(series: LazyFrame[IndexSeries]) -> LazyFrame[MidnightIndex]
 def daily_consumption(index: LazyFrame[MidnightIndex]) -> LazyFrame[DailyConsumption]
 def interval_flow(series: LazyFrame[IndexSeries]) -> LazyFrame[IntervalFlow]
@@ -124,6 +125,20 @@ in this order:
    (90th percentile 24 m³), and with a 1-litre resolution they say nothing about flow.
 6. **Drops are resolved** (`OUTLIER`, `AMBIGUOUS`, `PENDING`, or a new segment), below.
 7. **Transducers are flagged** for quality, below.
+
+#### Running on the whole history
+
+The steps run as three streaming passes, each joining only against small results already
+computed (copy counts and transducer ids; disputed copies and overlaps; the drop rule's input,
+sorted by transducer and time), so that no part of the query waits on another fed by the same scan.
+The drop rule then walks a narrow numeric input in Python (integer transducer ids, numbered in
+meter and serial order). Meters are independent, so `batches` > 1 runs all of this on contiguous
+ranges of meter ids, one after the other, and concatenates them in order: the result is the same
+(property test), memory is bounded by a range. `batches_for(readings, available_bytes)` sizes the
+batches to the machine: readings (counted from the files' metadata) × 80 bytes, the measured cost,
+against a share of the memory available when the run starts: half by default, leaving the rest to
+the caller's own frames; a machine dedicated to these runs sets `EGERIA_MEMORY_SHARE` higher. The daily job is one small batch. See the
+decision log (2026-11-14) for the measurements and the Polars runtime settings.
 
 #### Drops
 
@@ -260,12 +275,12 @@ With the drop rule (revision of 2026-11-06), on the whole 2026-10-15 extraction 
 | Meters with 1 / 2 / 3+ segments | 17,739 / 407 / 66 |
 | Flagged transducers (meters) | 92 of 18,678 (91); 13,972 flagged days |
 | Conservation per meter | exact for every meter |
-| Run time, whole history | about 7.5 minutes, almost all in `index_series` |
+| Run time, whole history (real-data tests, runtime settings of the decision log) | Batches sized to the machine: 2 on Marco's laptop (15.3 GB, ~9.7 GB free); both real-data tests 63 s, peak 7.8 GB RAM (10.6 GB committed), no paging. Same profile with 1, 2 and 4 batches: 45, 49 and 49 s, `index_series` at 7.1, 5.5 and 4.4 GB RAM: the batch count changes memory, not speed. Was 7.5 minutes and 19.1 GB committed on 2026-11-13 |
 
 Against the first rule (one midnight against its original neighbours, 2026-11-03): 711 fewer clean
 midnights (15,316,275 before); midnight outliers 796 → 1,341, plus 166 ambiguous or pending; meters
 with 3+ segments 78 → 66 and with 2 segments 432 → 407, since drops now resolve as dips or spikes
-instead of starting segments; run time about 2 → 7.5 minutes.
+instead of starting segments.
 
 ## Alternatives considered
 

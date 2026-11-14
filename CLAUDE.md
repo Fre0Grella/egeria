@@ -35,6 +35,46 @@ All five checks run in CI on every PR and must pass.
   only its column names, and work on the pseudonymised `data/letters.parquet`.
 - Thesis output (figures, tables, text) shows pseudonymised meter ids only.
 
+## Pipeline rules (Polars)
+
+Apply these every time a pipeline is planned or changed. Analyse statically first (code, plans,
+memory as rows × bytes per row), then confirm with one whole-data run that measures time and peak
+memory; do not explore by rerunning on the whole data.
+
+1. Use `scan_parquet` / `scan_csv` / `scan_ipc`, never `read_*`, to enable predicate, projection and
+   slice pushdown.
+2. Use the Lazy API. Build the full query as a LazyFrame; defer execution to the final `.collect()`
+   or `.sink_parquet()`.
+3. Never use `map_elements`, `apply` or Python UDFs. Use native expressions (`pl.col`,
+   `pl.when/then`, `pl.struct`, `pl.cumulative_*`, etc.).
+   *Exception:* the drop rule in `core/consumption.py` is a sequential walk per transducer in Python.
+   It runs on one narrow numeric input (integer transducer ids, time, index, type), only the
+   transducers with a drop go through the loop, and its outcome is attached by position.
+4. For datasets that do not fit in RAM, rely on the streaming engine (default since Polars 2.0:
+   `engine="auto"` resolves to streaming). Use `.sink_parquet()` to stream output to disk without full
+   materialisation.
+5. Call `.collect()` or `.sink_parquet()` exactly once at the end of the pipeline. Never collect
+   mid-pipeline: it breaks the optimizer.
+   *Exception, phase boundaries:* when a later join needs a small result derived from the same
+   source (keys, a dictionary, the few rows to fix), collect that result first and run the rest as
+   a new streaming pass that joins against it. In one query the streaming engine fans the source out
+   through a multiplexer and buffers it for the branch that waits: on 2026-11-14 that held the whole
+   decoded extraction (16.7 GB committed). Check each phase's physical graph
+   (`show_graph(engine="streaming", plan_stage="physical")`) for a multiplexer feeding a blocked
+   consumer.
+6. Filter and project (select only needed columns) as early as possible, before any `group_by` /
+   `join` / `sort`.
+7. Specify dtypes explicitly at scan time via the `schema` parameter.
+8. Use Parquet as the interchange format.
+9. Validate pipeline inputs and outputs with dataframely Schema classes. Call
+   `Schema.validate(df, cast=True)` at trust boundaries.
+10. Before finalizing any query, run `.explain(optimized=True)` to confirm pushdowns and
+    `.show_graph()` to see the plan as a DAG, then verify the actual bottleneck with one timed
+    whole-data run that records peak memory.
+
+If unsure whether a pattern is optimal or supported, check the reference docs: Polars at
+<https://docs.pola.rs>, dataframely at <https://dataframely.readthedocs.io>.
+
 ## Tests
 
 - Light TDD: write the test first for bug fixes and for ambiguous data rules; otherwise tests come in the

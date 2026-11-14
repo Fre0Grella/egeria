@@ -8,6 +8,7 @@ dependencies = [
     "dataframely>=3.1",
     "openpyxl>=3.1",
     "polars>=1.30",
+    "psutil>=7",
     "tzdata>=2025.2 ; sys_platform == 'win32'",
 ]
 
@@ -19,6 +20,7 @@ dev = [
     "pytest>=8.4",
     "ruff>=0.12",
     "types-openpyxl>=3.1.5.20261017",
+    "types-psutil>=7.2.2.20261111",
 ]
 
 [build-system]

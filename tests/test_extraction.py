@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from egeria.adapters.extraction import READING_TYPES, load_readings, month_files
+from egeria.adapters.extraction import READING_TYPES, count_readings, load_readings, month_files
 from egeria.core.readings import Readings
 
 Row = tuple[datetime, str, float, str, str]
@@ -72,6 +72,20 @@ def test_repeated_october_hour_is_its_first_occurrence(tmp_path: Path) -> None:
     df = load_readings(tmp_path, date(2025, 10, 26), date(2025, 10, 26)).collect()
     offset = df.select(pl.col("measured_at").dt.base_utc_offset()).item()
     assert offset + df.select(pl.col("measured_at").dt.dst_offset()).item() == timedelta(hours=2)
+
+
+def test_count_readings_counts_whole_months_of_the_period(tmp_path: Path) -> None:
+    rows: list[Row] = [
+        (datetime(2026, 8, 31, 0, 0), "1", 1.0, "LETTURA STORICA L1", "S"),
+        (datetime(2026, 9, 1, 0, 0), "1", 2.0, "LETTURA STORICA L1", "S"),
+        (datetime(2026, 9, 30, 23, 59), "1", 3.0, "LETTURA ATTUALE", "S"),
+    ]
+    write_month(tmp_path, "2026-08", rows[:1])
+    write_month(tmp_path, "2026-09", rows[1:])
+
+    assert count_readings(tmp_path, date(2026, 8, 1), date(2026, 9, 30)) == 3
+    # An upper bound: a period inside September still counts all of September.
+    assert count_readings(tmp_path, date(2026, 9, 2), date(2026, 9, 3)) == 2
 
 
 def test_period_is_inclusive_and_reads_only_its_months(tmp_path: Path) -> None:
