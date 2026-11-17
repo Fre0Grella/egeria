@@ -74,8 +74,8 @@ flowchart LR
 - **Functional core, imperative shell.** The domain logic (consumption series, detectors, alarms) is a
   set of pure functions on Polars data frames. Reading and writing files, databases and the web live in
   thin adapters at the edge. The same core serves the thesis backtest and the daily product job.
-- **Baseline first.** A rolling band per meter and reading type, with the regulation's "double rule" as
-  the reference to beat. Advanced models only where the baseline is measurably weak.
+- **Baseline first.** A rolling band per meter and signal, measured against the letters Aset sends
+  today. Advanced models only where the baseline is measurably weak.
 - **Point-in-time correctness.** Every computation takes an `as_of` date and sees only data known by
   then; a property test guards it. Results are reported as a band from best case (complete data the next
   day) to worst case (3-day data delay).
@@ -176,6 +176,10 @@ version, publish to the alarm page.
 | 2026-11-14 | Polars pipeline rules (project `CLAUDE.md`): lazy scans, streaming engine, one collect per phase, static plan analysis before one measured whole-data run | The whole-history index series took 7.5 minutes and 19 GB committed memory on a 15.3 GB machine; plans showed recomputed branches and fan-outs buffering whole scans | Exploring by rerunning on the whole data; the in-memory engine (measured: 65 s and 17.8 GB, against 35 s and 10.6 GB streaming) |
 | 2026-11-14 | Polars runtime settings, set before Polars loads (`tests/conftest.py`; `app` entry points when they exist): `POLARS_MAX_CONCURRENT_SCANS=4`, `POLARS_ROW_GROUP_PREFETCH_SIZE=32`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_PURGE_DECOMMITS=1` | Measured on the extraction: the reader defaults (16 files, 512 row groups ahead) decoded most of it ahead of the pipeline (4.4 GB for one scan, 1.4 GB bounded, same time); mimalloc kept freed memory committed, so every stage started from the last peak | Defaults; a smaller thread pool. These are internal settings, not documented API: recheck them on every Polars upgrade |
 | 2026-11-14 | Runs process meters in batches (contiguous meter ranges), as many as the machine needs: readings × 80 bytes (measured) against a share of the memory available at the start (psutil): half by default, more on a machine dedicated to these runs (`EGERIA_MEMORY_SHARE`) | Meters are independent (property-tested), so the output never depends on the batches: a weak machine does not page, a strong one runs in one pass; the daily job is one small batch | One pass over all meters; a fixed batch count (wrong on any other machine or data size); batches from data size alone; categorical ids in every contract (a contract change for a batch-only problem) |
+| 2026-11-17 | The detector targets hidden leaks: a leak alarm needs continuous flow (minimum flow above zero; night flow where it is missing) and several days above the band; an alarm is an episode, raised once | Aset's domain rule (a leak never lets the minimum flow reach zero), confirmed on the labels: min flow above zero on 98% of the days of the median hidden leak; one-day episodes are not wanted ([`design/detector.md`](design/detector.md)) | A band on daily consumption alone; an alarm per day above the band |
+| 2026-11-17 | The band runs as a walk over days, vectorised over all meters in NumPy (a second exception to the Polars rule against Python loops) | The band is recursive (episode days stay out of it) and the cold-start profile needs every meter's band on the previous day; 1,369 vectorised steps | A Python walk per meter (16 M iterations); a non-recursive robust band in pure Polars (kept for M3) |
+| 2026-11-17 | The regulation's double rule is not a reference detector; the baseline is measured against the letters | It is the relief rule for billing after a repaired leak (ARERA 218/2016/R/idr, Annex A, art. 19), applied over the bill's period, not a way to find leaks | The double rule as the reference to beat |
+| 2026-11-17 | Anomalous consumption without continuous flow is never an alarm: it goes to a separate background list, out of the alarm list, the alarm counts and the leak metrics | Too many alerts make Smart Metering's current list useless; these events still help explain complaints ([`design/detector.md`](design/detector.md)) | A second, lower-priority alarm kind in the same list |
 
 ## 10. Quality requirements
 
@@ -197,7 +201,7 @@ version, publish to the alarm page.
 | Daily file format not specified by Smart Metering (L1–L4 copies or filled L1 unknown) | Canonical schema supports both; treat the first real daily file as the specification and write its adapter from it |
 | 5,818 conflicting duplicate midnights in the extraction, caused by occasional errors in Smart Metering's handheld/concentrator software (confirmed 2026-11-03); a regenerated extraction is on its way | Resolve copies against current readings (`design/consumption.md`); rerun the data checks on the new files |
 | Single data supplier with one IT person; format may change without notice | Data contracts fail loudly at ingestion |
-| Near-zero consumers (second homes) make σ ≈ 0 | Minimum band width or dedicated handling after the baseline |
+| Near-zero consumers (second homes) make σ ≈ 0 | A floor on the band width at the resolution of each signal ([`design/detector.md`](design/detector.md)) |
 
 ## 12. Glossary
 
@@ -213,12 +217,13 @@ version, publish to the alarm page.
 | consumo | `consumption` | Difference between two indices |
 | punto di misura | `measurement_point` | Generic monitored point: a meter now, possibly a district later |
 | fascia | `band` | Normal range μ ± kσ |
-| allarme | `alarm` | A day outside the band, with severity and reason |
-| gravità | `severity` | Distance from the band edge |
+| allarme | `alarm` | An episode of days above the band, raised once, with severity and reason |
+| episodio | `episode` | Days from the start of a likely leak until the series is back within the band |
+| flusso continuo | `continuous_flow` | Minimum flow above zero on a day: water never stopped, a necessary sign of a leak |
+| gravità | `severity` | Estimated water lost per day above the band |
 | motivo | `reason_code` | Structured cause of an alarm |
 | verifica | `verification` | A technician's check of an alarm and its outcome |
 | perdita occulta | `hidden_leak` | Leak in a buried or non-visible part of the customer's plant |
 | lettera | `letter` | Notice sent by Aset for anomalous consumption |
-| regola del doppio | `double_rule` | Regulation threshold: ≥ 2× the same period's average in the two previous years |
 | profilo generico | `generic_profile` | Population profile used while a meter has little history |
 | perdita di rete | `network_leak` | Leak in the distribution network (possible future module) |
