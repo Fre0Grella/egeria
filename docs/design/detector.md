@@ -1,6 +1,6 @@
 # Design: detector and baseline band
 
-Status: draft
+Status: approved
 Issue: #10 (to be implemented by #11, the interface; #12, #13, #14)
 
 ## Goals and non-goals
