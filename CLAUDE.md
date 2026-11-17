@@ -34,6 +34,10 @@ All five checks run in CI on every PR and must pass.
   `data/raw/`, monthly readings as Parquet in `data/readings/`.
 - Never open, print or log the raw Aset letters spreadsheet: it holds names, addresses and phones. Read
   only its column names, and work on the pseudonymised `data/letters.parquet`.
+- The same holds for Aset's supply register (`data/raw/17-11-2026.xlsx`, customers' names, addresses
+  and coordinates): read it by column name, never print rows, and print only counts of the columns the
+  detector uses (meter, customer type, household size, contract start). Work on `data/meters.parquet`,
+  which keeps only those.
 - Thesis output (figures, tables, text) shows pseudonymised meter ids only.
 
 ## Pipeline rules (Polars)
