@@ -55,6 +55,9 @@ memory; do not explore by rerunning on the whole data.
    *Exception:* the drop rule in `core/consumption.py` is a sequential walk per transducer in Python.
    It runs on one narrow numeric input (integer transducer ids, time, index, type), only the
    transducers with a drop go through the loop, and its outcome is attached by position.
+   *Exception:* the band in `core/band.py` is a walk over days, vectorised over all meters in NumPy:
+   the band is recursive (held-back days depend on the alarms). The loop is over days, never over
+   meters or rows; preparing the rows and building the output frames stay in Polars.
 4. For datasets that do not fit in RAM, rely on the streaming engine (default since Polars 2.0:
    `engine="auto"` resolves to streaming). Use `.sink_parquet()` to stream output to disk without full
    materialisation.

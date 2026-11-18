@@ -109,7 +109,7 @@ meter.
 
 ## Interfaces and data contracts
 
-All in `egeria.core.detector`, pure, no I/O. Parameters are frozen dataclasses so that a backtest
+The contracts are in `egeria.core.detector`, the band in `egeria.core.band`; pure, no I/O. Parameters are frozen dataclasses so that a backtest
 run can log them as they are.
 
 ```python
@@ -155,7 +155,7 @@ is the caller's business, as for the consumption series.
 | --- | --- |
 | `DetectorInput` | `meter_id`, `day`, `consumption_l_day` (Float64, null if missing or not usable, below), `spread_days` (Int16, null with it), `night_l_h` (Float64, null if missing or implausible), `min_flow_l_h` (Float64, null if missing) |
 | `MeterProfile` | `meter_id`, `customer_type` (String, null if unknown), `people` (Int16, null if unknown), `contract_start` (Date, null if unknown); written by an adapter that reads only these columns of the register into `data/meters.parquet` |
-| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band; `ABOVE`: above it, kept out; `HELD`: in an episode, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool) |
+| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band; `ABOVE`: above it, kept out; `HELD`: in an episode, or in a run still open at `as_of`, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input; `PAUSE`: a neutral day, kept out), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool) |
 | `Alarms` | `meter_id`, `detector` (enum `band`; later models add to it), `start` (first day of the episode), `raised_day` (day whose data completed the rule), `end` (null while open at `as_of`), `reason` (main reason code), `reasons` (list of reason codes above at raise), `value`, `band_mean`, `band_upper` (Float64, of the main reason's signal, median over the days up to the raise), `days_above` (Int32), `severity_l_day` (Float64), `excess_l` (Float64, up to `end` or `as_of`), `generic_profile` (bool), `customer_type` (String, null if unknown) |
 
 Reason codes: `MIN_FLOW_ABOVE_BAND`, `NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`, `GAP_ABOVE_BAND`. Main reason: the first of them, in that order, that holds at the raise. The UI turns
@@ -205,17 +205,21 @@ that follows soon after hides inside the widened band (*Facts*: 414 hidden leaks
 463). The window counts eligible values, not calendar days: during a long episode the
 band keeps the last 60 normal values instead of emptying.
 
-**Gaps.** A spread gap is one measurement: its spread value (the total over its days, divided
-evenly) is compared with the consumption band once, on its last day, and counts as one day for the
-persistence. Min flow and night are missing during a gap (the whole packet is missing), so
-continuity is read on the day that closes it.
+**Gaps.** A spread gap is one measurement: its mean (the total over its days, divided evenly) is
+compared with the consumption band once, on its last day, and counts as one day for the
+persistence. Min flow and night are usually missing on that day too (the whole packet is missing),
+and reading them on the day after, from the packet that closes the gap, would look ahead; so a gap
+whose last day is above the band without a continuity reading is neutral (below). A leak across a
+gap is then neither extended nor broken by it: its run goes on after the gap.
 
 ### Days, runs and episodes
 
 Each meter-day is one of four states:
 
-- **Neutral**: no value on any signal, or a whole day of zero consumption (meter closed, house
-  empty, holidays). It neither extends nor breaks a run or an episode.
+- **Neutral**: no value on any signal, a whole day of zero consumption (meter closed, house
+  empty, holidays), or a value above its band with neither a min flow nor a night reading
+  (continuity unknown, so a leak cannot be told from use). It neither extends nor breaks a run or
+  an episode, and its values stay out of the bands (`PAUSE`).
 - **Above**: continuous flow and at least one signal above its band. **Continuous flow** means min
   flow above zero; on a day without a min flow reading (and on every day of the 2,381 meters
   without one), night flow above zero, a weaker proxy since any use between 02:00 and 05:00 counts.
@@ -241,6 +245,11 @@ large loss (2,000 l reached in 3 days is about 700 l a day) is raised on the thi
 waits the full week, which costs little since it loses little. While an episode is open no day enters any
 band, so a leak never becomes normal. The episode ends at the first of `end_after` within days in
 a row (`end` is that day); those within days then enter the bands.
+
+Values that were held back enter the band after the day that decides their fate is scored: a
+blip's values after the within day that breaks the run (and before that day's own values), an
+episode's last within days on the day that ends it. So the band on day D is made of the last
+`window` values marked `IN_BAND` that entered before D.
 
 A leak that goes on for months is one alarm, not one a day. Persistence costs between
 `persistence_min − 1` and `persistence − 1` days of delay; against a letter that today comes a
@@ -291,13 +300,14 @@ scored before a population profile exists.
 
 The band is recursive: which days enter it depends on the alarms, which depend on it (decision log,
 2026-10-28), and the population profile on D needs every meter's band on D − 1. Polars has no
-recursive window, so the walk runs **day by day over all meters at once** in NumPy: each signal is a
-meters × days matrix (18,212 × 1,369 × 3 signals as float32, 0.3 GB), each meter keeps a ring buffer
-of its last `window` eligible values and running sums, and every step of the walk is a vectorised
-operation on 18,212 meters, 1,369 steps in all. This is a second exception to the pipeline rule
-against Python loops (`CLAUDE.md`, rule 3), to be added there in #12: the loop is over days, never
-over meters or rows. Building `DetectorInput` and turning the walk's output back into frames stay in
-Polars.
+recursive window, so the walk runs **day by day over all meters at once** in NumPy. Polars sorts the
+rows by day, then meter, so each day is one contiguous slice; each signal is a column of those rows,
+each meter keeps a ring buffer of its last `window` eligible values with running sums, and every
+step of the walk is a vectorised operation on the meters of that day, 1,369 steps in all. A run's
+held rows are kept per meter (at most `max(persistence, end_after)`) and enter the band by row
+index. This is the second exception to the pipeline rule against Python loops (`CLAUDE.md`, rule
+3): the loop is over days, never over meters or rows. Preparing the rows (gap means, continuity,
+neutral days) and turning the walk's output back into frames stay in Polars.
 
 Meters are not batched: the population profile reads all of them, and the matrices fit. The daily
 product job reruns the walk over the whole history each morning (seconds) instead of keeping state.
@@ -343,6 +353,27 @@ Defaults, and the values to tune on the first two thirds (#19). Floors and `end_
 | `persistence_min`, `fast_volume_l` | 3 days, 2,000 l | 2 to 4 days, 1,000 to 3,000 l |
 | `prior_days` | 7 | fixed unless cold start is weak |
 
+## Results
+
+Measured on 2026-11-18 on the whole extraction (`tests/test_band_real_data.py`): 16,072,956
+meter-days, the band in 37–43 s with a peak of 5.2 GB for the process (the input frame included).
+
+| Result | Value |
+| --- | --- |
+| Days by state | 13,048,297 within, 2,446,521 neutral, 301,434 above, 276,704 in an episode |
+| Alarms | 8,260, 439 still open on 2026-09-30 |
+| Alarms a day, by year (2023 has bands only after its first 60 days) | 3.4 / 4.8 / 7.9 / 10.9 |
+| Main reason | min flow 4,200, night 3,214, consumption 846 |
+| Days above at the raise (25th / median / 75th percentile) | 3 / 5 / 7 |
+| Severity at the raise, l a day (25th / median / 75th / 90th) | 116 / 347 / 887 / 2,664 |
+
+Against the final labels (`data/labels/`), episodes starting after the first 75 days of history,
+an alarm counted when raised between 14 days before the start and the repair: 487 of 571 hidden
+leaks raised, a median 7 days after they start (25th / 75th percentile 4 / 15), 430 before their
+letter; 234 of 312 constant leaks, a median 3 days after. The prototype (*Facts*) raised 500 of
+564 with the same median, on the labels before their final review. These are a sanity check;
+the evaluation protocol is `evaluation.md`'s.
+
 ## Alternatives considered
 
 System-level choices (the band itself, its window and no continual learning) are in the decision
@@ -384,9 +415,8 @@ log of `../architecture.md`.
   `generic_profile`, a meter without a type or of a type with few meters on the profile of all, the
   weights move as `n / (n + 7)`, and the flag switches off at `window` days; a new contract
   empties the bands and ends an open episode on its start day.
-- **Band from its values:** on every day past cold start, `<signal>_mean` and the σ behind
-  `<signal>_upper` equal the mean and standard deviation of the last `window` values marked
-  `IN_BAND` before it.
+- **Band from its values:** on every day past cold start, `<signal>_mean` equals the mean of the
+  last `window` values marked `IN_BAND` that entered before it (*Days, runs and episodes*).
 - **Properties (Hypothesis):** no lookahead (changing or removing rows after D never changes scores,
   alarm starts and raises up to D); meter independence for meters past cold start (changing another
   meter never changes their scores); a series within its band never alarms; adding neutral days never
