@@ -124,7 +124,8 @@ class Detection(NamedTuple):
     alarms: dy.DataFrame[Alarms]
 
 class Detector(Protocol):
-    name: str
+    @property
+    def name(self) -> DetectorName: ...     # enum: band; later models add to it
     def detect(
         self,
         inputs: dy.DataFrame[DetectorInput],
@@ -154,7 +155,7 @@ is the caller's business, as for the consumption series.
 | --- | --- |
 | `DetectorInput` | `meter_id`, `day`, `consumption_l_day` (Float64, null if missing or not usable, below), `spread_days` (Int16, null with it), `night_l_h` (Float64, null if missing or implausible), `min_flow_l_h` (Float64, null if missing) |
 | `MeterProfile` | `meter_id`, `customer_type` (String, null if unknown), `people` (Int16, null if unknown), `contract_start` (Date, null if unknown); written by an adapter that reads only these columns of the register into `data/meters.parquet` |
-| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists) and `<signal>_above` (bool); `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool) |
+| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band; `ABOVE`: above it, kept out; `HELD`: in an episode, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool) |
 | `Alarms` | `meter_id`, `detector` (enum `band`; later models add to it), `start` (first day of the episode), `raised_day` (day whose data completed the rule), `end` (null while open at `as_of`), `reason` (main reason code), `reasons` (list of reason codes above at raise), `value`, `band_mean`, `band_upper` (Float64, of the main reason's signal, median over the days up to the raise), `days_above` (Int32), `severity_l_day` (Float64), `excess_l` (Float64, up to `end` or `as_of`), `generic_profile` (bool), `customer_type` (String, null if unknown) |
 
 Reason codes: `MIN_FLOW_ABOVE_BAND`, `NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`, `GAP_ABOVE_BAND`. Main reason: the first of them, in that order, that holds at the raise. The UI turns
@@ -383,6 +384,9 @@ log of `../architecture.md`.
   `generic_profile`, a meter without a type or of a type with few meters on the profile of all, the
   weights move as `n / (n + 7)`, and the flag switches off at `window` days; a new contract
   empties the bands and ends an open episode on its start day.
+- **Band from its values:** on every day past cold start, `<signal>_mean` and the σ behind
+  `<signal>_upper` equal the mean and standard deviation of the last `window` values marked
+  `IN_BAND` before it.
 - **Properties (Hypothesis):** no lookahead (changing or removing rows after D never changes scores,
   alarm starts and raises up to D); meter independence for meters past cold start (changing another
   meter never changes their scores); a series within its band never alarms; adding neutral days never

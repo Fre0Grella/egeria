@@ -1,17 +1,17 @@
 """Aset letters workbook: letters for anomalous consumption and the leaks found after them.
 
-The workbook holds names, addresses and phone numbers. Columns are read through an allow-list, so a
-personal column never enters a data frame, and a new or renamed column is left out until it is
-reviewed and added here.
+The workbook holds names, addresses and phone numbers: columns are read through the allow-lists
+below (`workbook.allowed_rows`).
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from datetime import date, datetime
 from pathlib import Path
 
 import dataframely as dy
 import polars as pl
-from openpyxl import load_workbook
+
+from egeria.adapters.workbook import allowed_rows
 
 LETTERS_SHEET = "Dati"
 LEAK_REPORTS_SHEET = "Dati senza duplicati"
@@ -74,23 +74,6 @@ def _day(value: object) -> date | None:
     raise ValueError(f"expected a date, got {type(value).__name__}")
 
 
-def _rows(path: Path, sheet: str, columns: Mapping[str, str]) -> Iterator[dict[str, object]]:
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        cells = workbook[sheet].iter_rows(values_only=True)
-        header = [str(h).strip() if h is not None else "" for h in next(cells)]
-        missing = [c for c in columns if c not in header]
-        if missing:
-            raise KeyError(f"sheet {sheet!r} lacks columns {missing}")
-        positions = {target: header.index(source) for source, target in columns.items()}
-        for row in cells:
-            if all(v is None for v in row):
-                continue
-            yield {target: row[i] for target, i in positions.items()}
-    finally:
-        workbook.close()
-
-
 def _integer(value: object) -> int | None:
     return None if value is None else int(str(value))
 
@@ -108,13 +91,13 @@ def _frame(rows: Iterator[dict[str, object]], dates: set[str], integers: set[str
 
 
 def load_letters(path: Path) -> dy.DataFrame[Letters]:
-    frame = _frame(_rows(path, LETTERS_SHEET, LETTER_COLUMNS), {"sent_on"}, set())
+    frame = _frame(allowed_rows(path, LETTERS_SHEET, LETTER_COLUMNS), {"sent_on"}, set())
     return Letters.validate(frame, cast=True)
 
 
 def load_leak_reports(path: Path) -> dy.DataFrame[LeakReports]:
     frame = _frame(
-        _rows(path, LEAK_REPORTS_SHEET, LEAK_REPORT_COLUMNS),
+        allowed_rows(path, LEAK_REPORTS_SHEET, LEAK_REPORT_COLUMNS),
         {"sent_on", "leak_start"},
         {"index_at_start_m3", "index_at_end_m3", "leak_volume_m3"},
     )
