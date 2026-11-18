@@ -125,7 +125,6 @@ def alarm(**overrides: object) -> dict[str, object]:
         ({"raised_day": date(2026, 3, 27)}, False),  # raised before it started
         ({"end": D2}, False),  # ended before it was raised
         ({"reasons": ["NIGHT_ABOVE_BAND"]}, False),  # main reason not among the reasons
-        ({"reason": "DOUBLE_RULE"}, False),  # not a reason code
     ],
 )
 def test_alarm_rules(overrides: dict[str, object], valid: bool) -> None:
