@@ -47,7 +47,7 @@ def test_one_month(readings_dir: Path) -> None:
 
 
 def test_meter_profiles_cover_the_extraction(readings_dir: Path) -> None:
-    path = readings_dir.parent / "meters.parquet"
+    path = readings_dir.parent / "clean" / "meters.parquet"
     if not path.is_file():
         pytest.skip(f"meter profiles not found in {path} (egeria.app.strip_register)")
     meters = MeterProfile.validate(pl.scan_parquet(path), cast=True).collect()
