@@ -28,8 +28,8 @@ models.
 
 ## Facts this design rests on
 
-Measured on 2026-11-17 on the labels of both years (`data/labels_claude.parquet`, letters up to
-2025-09 reviewed by Marco; `data/labels_tecnici.parquet`, the technicians' year to 2026-09): 574
+Measured on 2026-11-17 on the labels of both years (`data/labels/labels_claude.parquet`, letters up to
+2025-09 reviewed by Marco; `data/labels/labels_tecnici.parquet`, the technicians' year to 2026-09): 574
 hidden-leak episodes (*Rottura tipica occulta*) and 311 constant ones (*Rottura costante*) with a
 start date. Episodes still open on 2026-09-30 end there.
 

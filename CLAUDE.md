@@ -30,13 +30,19 @@ All five checks run in CI on every PR and must pass.
 
 ## Data rules
 
-- Data never enters the repository or CI. It lives in the gitignored `data/` folder: originals in
-  `data/raw/`, monthly readings as Parquet in `data/readings/`.
+- Data never enters the repository or CI. It lives in the gitignored `data/` folder:
+  - `raw/`: Aset's originals, untouched;
+  - `readings/`: monthly readings as Parquet;
+  - `clean/`: Aset's spreadsheets without personal data (`letters`, `leak_reports`, `meters`);
+  - `labels/`: the final labels (`labels_claude`, `labels_tecnici`) and `controlli.csv`, the one file
+    with every row Marco checked or has to check;
+  - `labels_work/`: labelling scripts, charts and intermediate files;
+  - `exports/`: files sent to Aset.
 - Never open, print or log the raw Aset letters spreadsheet: it holds names, addresses and phones. Read
-  only its column names, and work on the pseudonymised `data/letters.parquet`.
+  only its column names, and work on the pseudonymised `data/clean/letters.parquet`.
 - The same holds for Aset's supply register (`data/raw/17-11-2026.xlsx`, customers' names, addresses
   and coordinates): read it by column name, never print rows, and print only counts of the columns the
-  detector uses (meter, customer type, household size, contract start). Work on `data/meters.parquet`,
+  detector uses (meter, customer type, household size, contract start). Work on `data/clean/meters.parquet`,
   which keeps only those.
 - Thesis output (figures, tables, text) shows pseudonymised meter ids only.
 
