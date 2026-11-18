@@ -223,7 +223,11 @@ version, publish to the alarm page.
 | gravità | `severity` | Estimated water lost per day above the band |
 | motivo | `reason_code` | Structured cause of an alarm |
 | verifica | `verification` | A technician's check of an alarm and its outcome |
-| perdita occulta | `hidden_leak` | Leak in a buried or non-visible part of the customer's plant |
+| perdita occulta | `hidden_leak` | Leak in a buried or non-visible part of the customer's plant; label *Rottura tipica occulta* |
+| rottura costante | `constant_leak` | Leak that steps to a flat flow (label *Rottura costante*) |
+| consumo anomalo | `anomalous_consumption` | High use without continuous flow: not a leak (label *CONSUMO*) |
+| nessuna rottura | `no_leak` | A letter after which no leak was found (label *NO ROTTURA*) |
+| etichetta | `label` | What was found on a meter after a letter, or without one: kind, start, end, source |
 | lettera | `letter` | Notice sent by Aset for anomalous consumption |
 | profilo generico | `generic_profile` | Population profile used while a meter has little history |
 | perdita di rete | `network_leak` | Leak in the distribution network (possible future module) |
