@@ -393,7 +393,12 @@ def series(steps: list[int], keep: list[bool], meter: str = "A") -> list[Row]:
 def test_consumption_is_conserved(steps: list[int], keep: list[bool]) -> None:
     index, rejected, daily = run(series(steps, keep))
 
-    assert rejected.is_empty()
+    # Small decreases are kept. The only reading set aside is a drop above the tolerance at the end
+    # of the data, which waits with every later reading for the days that decide it (PENDING).
+    assert set(rejected["reason"].cast(pl.String)) <= {"pending"}
+    if not rejected.is_empty():
+        last_kept = index.select(pl.col("day").max()).item()
+        assert rejected.select((pl.col("measured_at").dt.date() > last_kept).all()).item()
     first, last = index["index_l"][0], index["index_l"][-1]
     assert daily["consumption_l"].sum() == last - first
     assert daily.height == len(steps) - 1
