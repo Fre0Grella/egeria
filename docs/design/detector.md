@@ -142,6 +142,7 @@ class BandDetector:                 # implements Detector, name "band"
     fast_volume_l: float = 2000.0   # estimated litres lost over the run that raise it early
     end_after: int = 3              # days back within the band that end an episode
     prior_days: int = 7             # cold start: own days at which own band and profile weigh the same
+    profile_min_meters: int = 30    # full bands a population profile needs, per type or overall
     floor_consumption_l_day: float = 10.0
     floor_night_l_h: float = 1.0
     floor_min_flow_l_h: float = 1.0
@@ -155,8 +156,8 @@ is the caller's business, as for the consumption series.
 | --- | --- |
 | `DetectorInput` | `meter_id`, `day`, `consumption_l_day` (Float64, null if missing or not usable, below), `spread_days` (Int16, null with it), `night_l_h` (Float64, null if missing or implausible), `min_flow_l_h` (Float64, null if missing) |
 | `MeterProfile` | `meter_id`, `customer_type` (String, null if unknown), `people` (Int16, null if unknown), `contract_start` (Date, null if unknown); written by an adapter that reads only these columns of the register into `data/meters.parquet` |
-| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band; `ABOVE`: above it, kept out; `HELD`: in an episode, or in a run still open at `as_of`, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input; `PAUSE`: a neutral day, kept out), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool) |
-| `Alarms` | `meter_id`, `detector` (enum `band`; later models add to it), `start` (first day of the episode), `raised_day` (day whose data completed the rule), `end` (null while open at `as_of`), `reason` (main reason code), `reasons` (list of reason codes above at raise), `value`, `band_mean`, `band_upper` (Float64, of the main reason's signal, median over the days up to the raise), `days_above` (Int32), `severity_l_day` (Float64), `excess_l` (Float64, up to `end` or `as_of`), `generic_profile` (bool), `customer_type` (String, null if unknown) |
+| `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band, which a value above a band still mixed with the profile can do; `ABOVE`: above it, kept out; `HELD`: in an episode, or in a run still open at `as_of`, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input; `PAUSE`: a neutral day, kept out), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool: a value of the day was scored against a band mixed with the profile) |
+| `Alarms` | `meter_id`, `detector` (enum `band`; later models add to it), `start` (first day of the episode), `raised_day` (day whose data completed the rule), `end` (null while open at `as_of`), `reason` (main reason code), `reasons` (list of reason codes above at raise), `value`, `band_mean`, `band_upper` (Float64, of the main reason's signal, median over the days up to the raise), `days_above` (Int32), `severity_l_day` (Float64), `excess_l` (Float64, up to `end` or `as_of`), `generic_profile` (bool: some day of the run up to the raise was), `customer_type` (String, null if unknown) |
 
 Reason codes: `MIN_FLOW_ABOVE_BAND`, `NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`, `GAP_ABOVE_BAND`. Main reason: the first of them, in that order, that holds at the raise. The UI turns
 a code and its numbers into a sentence ("minimum flow 12 l/h for 9 days, usually 0–3").
@@ -197,7 +198,8 @@ are left to the ranking; a minimum severity is a tuning option if the evaluation
 the budget.
 
 A value is eligible when it is not null, is not a spread day (a gap is judged on its total, below,
-and never builds the band; agreed on #10, 2026-11-03), is not above its own band, and its day is
+and never builds the band; agreed on #10, 2026-11-03), is not above its own band (unless the band
+is still mixed with the profile, *Cold start*), and its day is
 not in an open run or episode (below). Each signal decides for itself: on a blip day the signals
 that stayed within their band enter it, the one above does not. Without this rule the days of a
 blip (a refill, a few days with a tap left open) enter the band after the run breaks, and a leak
@@ -267,18 +269,31 @@ the episode's days. Ranking by lost litres puts large losses first, the other pr
 
 ### Cold start (#13)
 
-A meter with n < `window` eligible values of a signal uses a mix of its own band and a
+A meter with n < `window` values in the band of a signal uses a mix of its own band and a
 **population profile**: μ = w · μ_own + (1 − w) · μ_pop, σ² = w · σ²_own + (1 − w) · σ²_pop, with
-w = n / (n + `prior_days`), so the meter's own days weigh as much as the profile after 7 days. From
-n = `window` on the band is the meter's own alone. `generic_profile` is true while any signal of the
-meter is still mixed.
+w = n / (n + `prior_days`), so the meter's own values weigh as much as the profile after 7. From
+n = `window` on the band is the meter's own alone. `generic_profile` marks a day on which a value
+was scored against a mixed band, and an alarm whose run had such a day.
 
 The profile on day D, per signal and **customer type** (*tipologia di utenza*, from Aset's meter
 register), is the median of μ and the median of σ over the meters of that type whose band is full
-on D − 1: point-in-time. A type with fewer than 30 such meters, or a meter without a type, uses the
-profile of all meters. A new condominium then starts from condominiums, not from the median house.
-The type is also on every alarm, so the evaluation can report and tune by type; per-type parameters
-(k, floors) wait until it shows a type behaving differently.
+on D − 1: point-in-time. A type with fewer than `profile_min_meters` (30) such meters, or a meter
+without a type, uses the profile of all meters; with fewer than 30 full bands in all there is no
+profile, and a meter without a full band of its own is not scored. A new condominium then starts
+from condominiums, not from the median house. For min flow and night the median meter sits at
+zero, so a new meter starts with the continuity rule at the floor. The type is also on every alarm,
+so the evaluation can report and tune by type; per-type parameters (k, floors) wait until it shows
+a type behaving differently. The first `window` days of the history only build bands: nothing is
+scored before a population profile exists.
+
+**While the band is mixed, values above it enter it too**, on within days and in blips; runs and
+episodes still hold theirs back. Without this exception a meter whose normal sits above its type's
+profile never learns it: a steady 4 l/h of min flow is above a profile edge of 3 l/h every day, so
+none of its values enters, n stays at 0 and the meter stays on the profile for good. Measured on
+the whole history with the exception off: 2,748 of 10,184 alarms on a mixed band, 1,627 of them on
+meters more than 90 days old, 1,023 on 134 meters. With it: 932 of 8,802, 234 on meters older than
+90 days, 2 meters with 5 or more. A meter with a constant flow from its first day raises one alarm,
+a constant leak by Aset's own definition, which stays open while the flow lasts.
 
 The type and the household size are taken as they are in the register today, for the whole
 history: they change rarely, and that is an assumption of the backtest. The household size can
@@ -286,15 +301,14 @@ refine the *domestico* profile (median per type and size) if the evaluation show
 is too coarse. Aset's estimated annual consumption is not used: it comes from past readings and
 would leak the future into the backtest.
 
-**A new contract restarts the bands.** On `contract_start`, when it falls inside the history, the
-meter's bands are emptied and it goes back to cold start: a new customer is a new consumption
-pattern, and an episode open at that day ends there. This is the case of the "never-ending episode"
-that is a new tenant, known from the register without waiting for a technician (2,006 meters). Only
-the current contract is in the register, so earlier changes on the same meter are not seen.
-For min flow and night the median meter sits at zero, so a new meter starts with the continuity
-rule at the floor; for consumption a large new user will look above the band in its first days and
-its alarms carry the flag. The first `window` days of the history only build bands: nothing is
-scored before a population profile exists.
+**A new contract does not restart the bands.** Measured on the 1,683 meters whose contract started
+at least 60 days inside their history: median consumption over the 60 days after it is within half
+and twice that of the 60 days before on 1,071 (64%); 35 episodes are open on the contract day, 12 of
+them still open 90 days later; alarms per 30 days around it stay flat (28, 25, 37 before, 28, 34,
+31 after); and 10 labelled leaks span a contract start, which a restart would have closed. The
+contract date is often administrative (a *voltura* within the family), so an episode that never
+ends is left to the technician's verdict (*After the raise*). `contract_start` stays in
+`MeterProfile` for the evaluation to report against.
 
 ### Running it
 
@@ -351,28 +365,34 @@ Defaults, and the values to tune on the first two thirds (#19). Floors and `end_
 | `k` | 3 | 2 to 4 |
 | `persistence` | 7 days | 5, 7, 14 |
 | `persistence_min`, `fast_volume_l` | 3 days, 2,000 l | 2 to 4 days, 1,000 to 3,000 l |
-| `prior_days` | 7 | fixed unless cold start is weak |
+| `prior_days`, `profile_min_meters` | 7, 30 | fixed unless cold start is weak |
 
 ## Results
 
 Measured on 2026-11-18 on the whole extraction (`tests/test_band_real_data.py`): 16,072,956
-meter-days, the band in 37–43 s with a peak of 5.2 GB for the process (the input frame included).
+meter-days, the band with cold start in 54–58 s with a peak of 5.1 GB for the process (the input
+frame included; 37–43 s without cold start, whose profile is a median per type each day).
 
 | Result | Value |
 | --- | --- |
-| Days by state | 13,048,297 within, 2,446,521 neutral, 301,434 above, 276,704 in an episode |
-| Alarms | 8,260, 439 still open on 2026-09-30 |
-| Alarms a day, by year (2023 has bands only after its first 60 days) | 3.4 / 4.8 / 7.9 / 10.9 |
-| Main reason | min flow 4,200, night 3,214, consumption 846 |
+| Days by state | 12,952,900 within, 2,466,084 neutral, 306,145 above, 347,827 in an episode |
+| Alarms | 8,802, 501 still open on 2026-09-30, 932 on a band mixed with the profile |
+| Alarms a day, by year (2023 has bands only after its first 60 days) | 3.9 / 5.5 / 8.6 / 10.6 |
+| Main reason | min flow 4,694, night 3,283, consumption 825 |
 | Days above at the raise (25th / median / 75th percentile) | 3 / 5 / 7 |
-| Severity at the raise, l a day (25th / median / 75th / 90th) | 116 / 347 / 887 / 2,664 |
+| Severity at the raise, l a day (25th / median / 75th / 90th) | 119 / 349 / 900 / 2,742 |
 
 Against the final labels (`data/labels/`), episodes starting after the first 75 days of history,
-an alarm counted when raised between 14 days before the start and the repair: 487 of 571 hidden
-leaks raised, a median 7 days after they start (25th / 75th percentile 4 / 15), 430 before their
-letter; 234 of 312 constant leaks, a median 3 days after. The prototype (*Facts*) raised 500 of
-564 with the same median, on the labels before their final review. These are a sanity check;
-the evaluation protocol is `evaluation.md`'s.
+an alarm counted when raised between 14 days before the start and the repair:
+
+| Variant | Hidden leaks raised (of 571) | Median days from start | Before the letter | Constant leaks raised (of 312) | Alarms |
+| --- | --- | --- | --- | --- | --- |
+| No cold start (#12) | 487 | 7 | 430 | 234 | 8,260 |
+| Cold start, values above a mixed band kept out | 518 | 6 | 468 | 247 | 10,184 |
+| Cold start as designed | 519 | 6 | 466 | 248 | 8,802 |
+
+The prototype (*Facts*) raised 500 of 564 with a median of 7 days, on the labels before their
+final review. These are a sanity check; the evaluation protocol is `evaluation.md`'s.
 
 ## Alternatives considered
 
@@ -386,6 +406,8 @@ log of `../architecture.md`.
 | An alarm per day above the band | A leak of 60 days would be 60 alarms; the budget is about new cases |
 | Alarm on the first day above the band | One-day episodes are not wanted; a week of delay is small against today's 31 days |
 | A calendar window of 60 days with episode days removed | Empties during an episode longer than 60 days, the median hidden leak |
+| Keep values above the band out of it during cold start too | A meter whose normal is above its type's profile never leaves cold start: 1,627 alarms on meters more than 90 days old against 234 (*Cold start*) |
+| Restart the bands on a new contract | Consumption does not change at most contract starts, and a restart closes real leaks (*Cold start*) |
 | Let blip days enter the band once the run breaks (first draft) | A blip widens the band and a leak soon after hides in it: 414 hidden leaks raised against 463. Keeping values above the band out truncates it at μ + kσ, which narrows σ a little; measured, alarms outside the labels go from 0.15 to 0.32 per meter-year |
 | A fixed persistence of 7 days | Large leaks wait as long as drips: a median 10 days to raise one losing 1 m³ a day, against 3 |
 | The regulation's double rule (mean daily consumption at least twice that of the same period in the two previous years) as the reference detector | It is the relief rule for billing after a leak is repaired (ARERA, delibera 218/2016/R/idr, Annex A, art. 19), over the bill's period, not a detection rule; it needs two years of history and reacts to a hidden leak only once it doubles the mean |
@@ -412,9 +434,11 @@ log of `../architecture.md`.
   above day; step and flagged days leave consumption out but not min flow; clock-change days give the
   same signal values as 24-hour days for the same flow.
 - **Synthetic, cold start:** a new meter starts on the population profile of its type with
-  `generic_profile`, a meter without a type or of a type with few meters on the profile of all, the
-  weights move as `n / (n + 7)`, and the flag switches off at `window` days; a new contract
-  empties the bands and ends an open episode on its start day.
+  `generic_profile`, the weights move as `n / (n + 7)`, and the flag switches off at `window`
+  values; a meter without a type or of a type with few meters uses the profile of all; nothing is
+  scored before enough full bands; a leak on a new meter raises with the flag; a new meter with a
+  steady flow above its profile and some quiet days learns its own band without alarms, and one
+  with a constant flow raises once.
 - **Band from its values:** on every day past cold start, `<signal>_mean` equals the mean of the
   last `window` values marked `IN_BAND` that entered before it (*Days, runs and episodes*).
 - **Properties (Hypothesis):** no lookahead (changing or removing rows after D never changes scores,

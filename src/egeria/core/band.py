@@ -92,13 +92,15 @@ class BandDetector:
     floor_consumption_l_day: float = 10.0
     floor_night_l_h: float = 1.0
     floor_min_flow_l_h: float = 1.0
+    prior_days: int = 7  # cold start: own values at which own band and profile weigh the same
+    profile_min_meters: int = 30  # full bands a population profile needs, per type or overall
     name: DetectorName = field(default=DetectorName.BAND, init=False)
 
     def __post_init__(self) -> None:
         if not self.window >= 2 or not 1 <= self.persistence_min <= self.persistence:
             raise ValueError("need window >= 2 and 1 <= persistence_min <= persistence")
-        if self.end_after < 1:
-            raise ValueError("need end_after >= 1")
+        if self.end_after < 1 or self.prior_days < 0 or self.profile_min_meters < 1:
+            raise ValueError("need end_after >= 1, prior_days >= 0, profile_min_meters >= 1")
 
     def detect(
         self,
@@ -107,7 +109,7 @@ class BandDetector:
         as_of: date,
     ) -> Detection:
         rows = _prepare(inputs, as_of)
-        walk = _Walk(self, rows)
+        walk = _Walk(self, rows, _customer_types(rows, meters))
         walk.run()
         return Detection(walk.scores(rows), walk.alarms(rows, meters))
 
@@ -175,6 +177,14 @@ def _prepare(inputs: dy.DataFrame[DetectorInput], as_of: date) -> pl.DataFrame:
     return rows.collect()
 
 
+def _customer_types(rows: pl.DataFrame, meters: dy.DataFrame[MeterProfile]) -> Ints:
+    """Each walk meter's customer type as a number from 0, or -1 when unknown."""
+    ids = rows.select("meter", METER).unique("meter")
+    types = ids.join(meters.select(METER, "customer_type"), on=METER, how="left").sort("meter")
+    codes = pl.col("customer_type").rank("dense").cast(pl.Int64) - 1
+    return types.select(codes.fill_null(-1))["customer_type"].to_numpy()
+
+
 # The walk (NumPy) -----------------------------------------------------------------------------
 
 
@@ -190,15 +200,22 @@ class _Bands:
         self.count = np.zeros((3, meters), dtype=np.int64)
         self.next = np.zeros((3, meters), dtype=np.int64)
 
-    def band(self, signal: int, meters: Ints) -> tuple[Floats, Floats]:
-        """Mean and upper edge for these meters; NaN until the band is full."""
+    def own(self, signal: int, meters: Ints) -> tuple[Ints, Floats, Floats]:
+        """Count, mean and variance of the values each meter has in its band (0 when empty)."""
         n = self.count[signal, meters]
-        full = n == self.window
-        mean = self.sum[signal, meters] / self.window
-        variance = (self.sum_sq[signal, meters] - self.window * mean**2) / (self.window - 1)
-        sigma = np.sqrt(np.maximum(variance, 0.0))
-        upper = mean + self.k * np.maximum(sigma, self.floors[signal])
-        return np.where(full, mean, np.nan), np.where(full, upper, np.nan)
+        mean = self.sum[signal, meters] / np.maximum(n, 1)
+        spread = self.sum_sq[signal, meters] - n * mean**2
+        variance = np.where(n >= 2, spread / np.maximum(n - 1, 1), 0.0)
+        return n, mean, np.maximum(variance, 0.0)
+
+    def full(self, signal: int) -> tuple[Ints, Floats, Floats]:
+        """The meters whose band is full, with their mean and standard deviation."""
+        meters = np.flatnonzero(self.count[signal] == self.window)
+        _, mean, variance = self.own(signal, meters)
+        return meters, mean, np.sqrt(variance)
+
+    def upper(self, signal: int, mean: Floats, variance: Floats) -> Floats:
+        return mean + self.k * np.maximum(np.sqrt(variance), self.floors[signal])
 
     def add(self, signal: int, meters: Ints, values: Floats) -> None:
         """Push one value per meter; `meters` holds each meter at most once."""
@@ -215,8 +232,10 @@ class _Bands:
 class _Walk:
     """The day-by-day walk over all meters (design: detector.md, Days, runs and episodes)."""
 
-    def __init__(self, params: BandDetector, rows: pl.DataFrame) -> None:
+    def __init__(self, params: BandDetector, rows: pl.DataFrame, types: Ints) -> None:
         self.p = params
+        self.type = types
+        self.n_types = int(types.max()) + 1 if types.size else 0
         self.meter = rows["meter"].to_numpy()
         self.day = rows["day_number"].to_numpy()
         self.x = np.stack([rows[s].cast(pl.Float64).fill_null(np.nan).to_numpy() for s in SIGNALS])
@@ -237,6 +256,8 @@ class _Walk:
         self.excess = np.zeros(n_rows)  # estimated litres lost on an above day
         self.state = np.zeros(n_rows, dtype=np.uint8)
         self.entered = np.zeros((3, n_rows), dtype=np.bool_)
+        self.mixed = np.zeros((3, n_rows), dtype=np.bool_)  # scored against a mixed band
+        self.generic = np.zeros(n_rows, dtype=np.bool_)  # some value scored against a mixed band
 
         # Per meter.
         cap = max(params.persistence, params.end_after)
@@ -258,6 +279,7 @@ class _Walk:
         self.alarm_upper: list[Floats] = []
         self.alarm_days: list[Ints] = []
         self.alarm_severity: list[Floats] = []
+        self.alarm_generic: list[Bools] = []
         self.n_alarms = 0
         self.alarm_end: list[int] = []  # by alarm index, -1 while open
         self.alarm_excess: list[float] = []
@@ -275,10 +297,12 @@ class _Walk:
         return self.pending[meters], filled
 
     def _admit(self, meters: Ints, rows: Ints) -> None:
-        """Values of these rows (one per meter) that are within their band enter it."""
+        """Values of these rows (one per meter) that are within their band enter it; while the
+        band is mixed with the profile, values above it enter too, so that a meter whose normal
+        is far from its type's still learns it."""
         for s in range(3):
             v = self.x[s, rows]
-            ok = ~np.isnan(v) & ~self.above[s, rows]
+            ok = ~np.isnan(v) & (~self.above[s, rows] | self.mixed[s, rows])
             if s == CONSUMPTION:
                 ok &= ~self.spread[rows]
             self.bands.add(s, meters[ok], v[ok])
@@ -300,12 +324,56 @@ class _Walk:
         for start, stop in zip([0, *bounds], [*bounds, self.day.size], strict=True):
             self._day(np.arange(start, stop, dtype=np.int64))
 
+    def _profile(self) -> Floats:
+        """Median mean and median standard deviation of the full bands, per signal and customer
+        type, the last row for all meters (signal, type + 1, 2); NaN with too few full bands.
+
+        Read at the start of a day, so it holds the bands as they were at the end of the day
+        before: point-in-time, the same for every meter of a type.
+        """
+        profile = np.full((3, self.n_types + 1, 2), np.nan)
+        enough = self.p.profile_min_meters
+        for s in range(3):
+            meters, mean, sigma = self.bands.full(s)
+            if meters.size >= enough:
+                profile[s, -1] = np.median(mean), np.median(sigma)
+            types = self.type[meters]
+            for t in np.unique(types[types >= 0]).tolist():
+                of_type = types == t
+                if of_type.sum() >= enough:
+                    profile[s, t] = np.median(mean[of_type]), np.median(sigma[of_type])
+        return profile
+
+    def _band(self, signal: int, meters: Ints, profile: Floats) -> tuple[Floats, Floats, Bools]:
+        """Mean, upper edge and whether the band is mixed with the population profile.
+
+        Below `window` values the meter's own band is mixed with the profile of its type (or of
+        all meters), its own values weighing n / (n + prior_days); NaN without a profile.
+        """
+        n, own_mean, own_variance = self.bands.own(signal, meters)
+        full = n == self.p.window
+        types = self.type[meters]
+        typed = (types >= 0) & ~np.isnan(profile[signal, np.maximum(types, 0), 0])
+        row = np.where(typed, types, self.n_types)  # the last row: all meters
+        pop_mean: Floats = profile[signal, row, 0]
+        pop_sigma: Floats = profile[signal, row, 1]
+        w = n / (n + self.p.prior_days) if self.p.prior_days else np.ones(n.size)
+        mean = np.where(full, own_mean, w * own_mean + (1 - w) * pop_mean)
+        variance = np.where(full, own_variance, w * own_variance + (1 - w) * pop_sigma**2)
+        mixed = ~full & ~np.isnan(pop_mean)
+        mean = np.where(full | mixed, mean, np.nan)
+        return mean, self.bands.upper(signal, mean, variance), mixed
+
     def _day(self, rows: Ints) -> None:
         meters = self.meter[rows]
         excess = np.zeros(rows.size)
+        profile = self._profile()
+        generic = np.zeros(rows.size, dtype=np.bool_)
         for s in range(3):
-            mean, upper = self.bands.band(s, meters)
+            mean, upper, mixed = self._band(s, meters, profile)
             v = self.x[s, rows]
+            self.mixed[s, rows] = mixed
+            generic |= mixed & ~np.isnan(v)
             above = v > upper  # False on NaN: no value or no band
             self.mean[s, rows], self.upper[s, rows], self.above[s, rows] = mean, upper, above
             excess = np.maximum(excess, np.where(above, (v - upper) * TO_L_DAY[s], 0.0))
@@ -319,6 +387,7 @@ class _Walk:
         is_within = ~neutral & ~is_above
         excess = np.where(is_above, excess, 0.0)
         self.excess[rows] = excess
+        self.generic[rows] = generic
         episode = self.in_episode[meters]
         self.state[rows] = np.select(
             [neutral, episode, is_above], [State.NEUTRAL, State.EPISODE, State.ABOVE], State.WITHIN
@@ -405,6 +474,7 @@ class _Walk:
         self.alarm_upper.append(of_main(self.upper))
         self.alarm_days.append(self.run_days[meters].copy())
         self.alarm_severity.append(run_median(np.where(filled, self.excess[pending], np.nan)))
+        self.alarm_generic.append((filled & self.generic[pending]).any(axis=1))
         self.alarm_end.extend([-1] * n)
         self.alarm_excess.extend(self.run_loss[meters].tolist())
         self.n_alarms += n
@@ -425,11 +495,11 @@ class _Walk:
         conditions = [
             gap & ~above,  # gap days have no value of their own but the last
             np.isnan(self.x[signal]),
+            self.entered[signal],  # above a mixed band, a value can still enter
             above,
             self.neutral,
-            self.entered[signal],
         ]
-        uses = [Use.GAP, Use.MISSING, Use.ABOVE, Use.PAUSE, Use.IN_BAND]
+        uses = [Use.GAP, Use.MISSING, Use.IN_BAND, Use.ABOVE, Use.PAUSE]
         return np.select(conditions, uses, Use.HELD).astype(np.uint32)
 
     def scores(self, rows: pl.DataFrame) -> pl.DataFrame:
@@ -442,7 +512,7 @@ class _Walk:
         scores = rows.select(METER, "day", "continuous").with_columns(
             **columns,
             state=pl.Series(self.state.astype(np.uint32)).cat.to(pl.Enum(STATES)),
-            generic_profile=pl.lit(False),
+            generic_profile=pl.Series(self.generic),
         )
         return BandScores.validate(scores.select(BandScores.column_names()), cast=True)
 
@@ -470,6 +540,7 @@ class _Walk:
                 "days_above": np.concatenate(self.alarm_days),
                 "severity_l_day": np.concatenate(self.alarm_severity),
                 "excess_l": np.array(self.alarm_excess),
+                "generic_profile": np.concatenate(self.alarm_generic),
             }
         ).with_columns(
             detector=pl.lit(self.p.name.value),
@@ -480,7 +551,6 @@ class _Walk:
             reasons=pl.concat_list(
                 [pl.when(pl.col(c.value)).then(pl.lit(c.value)) for c in codes]
             ).list.drop_nulls(),
-            generic_profile=pl.lit(False),
         )
         frame = frame.with_columns(reason=pl.col("reasons").list.first()).join(
             meters.select(METER, "customer_type"), on=METER, how="left"

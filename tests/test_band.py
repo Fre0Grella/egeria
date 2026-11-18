@@ -56,10 +56,18 @@ def detect(
     data: pl.DataFrame | Sequence[Day],
     as_of: date | None = None,
     detector: BandDetector = SHORT,
+    types: dict[str, str | None] | None = None,
 ) -> Detection:
     inputs = data if isinstance(data, pl.DataFrame) else frame(data)
     valid: dy.DataFrame[DetectorInput] = DetectorInput.validate(inputs, cast=True)
-    return detector.detect(valid, MeterProfile.create_empty(), as_of or date(2100, 1, 1))
+    meters = MeterProfile.validate(
+        pl.DataFrame(
+            {"meter_id": list((types or {}).keys()), "customer_type": list((types or {}).values())},
+            schema={"meter_id": pl.String, "customer_type": pl.String},
+        ).with_columns(people=pl.lit(None), contract_start=pl.lit(None)),
+        cast=True,
+    )
+    return detector.detect(valid, meters, as_of or date(2100, 1, 1))
 
 
 def day(i: int) -> date:
@@ -339,3 +347,102 @@ def test_adding_neutral_days_never_changes_alarms(data: pl.DataFrame, extra: lis
     )
 
     assert detect(data).alarms.equals(detect(paused).alarms)
+
+
+# Cold start --------------------------------------------------------------------------------
+
+COLD = BandDetector(window=W, profile_min_meters=3)
+NEW = 40  # the day the new meter's history starts
+
+
+Types = dict[str, str | None]
+
+
+def population(new: Sequence[Day], new_type: str | None) -> tuple[pl.DataFrame, Types]:
+    """Three houses of type A (about 200 l a day), three of type B (about 1,000), and a new meter
+    whose history starts on day NEW."""
+    houses = [frame(normal(70), meter=f"a{i}") for i in range(3)]
+    flat_days: list[Day] = [(BASE_L_DAY * 5 + (i % 3) * 25, 0.0, 0.0) for i in range(70)]
+    flats = [frame(flat_days, meter=f"b{i}") for i in range(3)]  # 1,000-1,050 l a day
+    data = pl.concat([*houses, *flats, frame(new, meter="new", start=day(NEW))])
+    types: Types = {f"a{i}": "A" for i in range(3)}
+    types.update({f"b{i}": "B" for i in range(3)})
+    return data, types | {"new": new_type}
+
+
+def of(result: Detection, meter: str) -> pl.DataFrame:
+    return result.scores.filter(pl.col("meter_id") == meter).sort("day")
+
+
+def test_a_new_meter_starts_on_its_types_profile_and_moves_to_its_own() -> None:
+    steady: list[Day] = [(1010.0, 0.0, 0.0)] * 20  # within the type B band
+    data, types = population(steady, "B")
+    result = detect(data, detector=COLD, types=types)
+
+    new, flat = of(result, "new"), of(result, "b0")
+    for n in range(W + 1):  # n of its own values in the band on its day n
+        w = n / (n + COLD.prior_days)
+        profile = flat.filter(pl.col("day") == day(NEW + n))["consumption_mean"].item()
+        row = new.row(n, named=True)
+        expected = 1010.0 if n == W else w * 1010.0 + (1 - w) * profile
+        assert row["consumption_mean"] == pytest.approx(expected), n
+        assert row["generic_profile"] is (n < W), n
+    assert new.row(0, named=True)["min_flow_upper"] == pytest.approx(3.0)  # the floor
+
+
+def test_a_meter_without_a_type_or_of_a_small_type_uses_all_meters() -> None:
+    for new_type in (None, "C"):
+        data, types = population(normal(5), new_type)
+        result = detect(data, detector=COLD, types=types)
+
+        means = result.scores.filter((pl.col("day") == day(NEW)) & (pl.col("meter_id") != "new"))[
+            "consumption_mean"
+        ]
+        first = of(result, "new").row(0, named=True)
+        assert first["consumption_mean"] == pytest.approx(means.median()), new_type
+        assert first["generic_profile"]
+
+
+def test_no_profile_before_enough_full_bands() -> None:
+    data, types = population(normal(5), "A")
+    result = detect(data, detector=COLD, types=types)
+
+    early = result.scores.filter(pl.col("day") < day(W))
+    assert early["consumption_mean"].null_count() == early.height
+    assert not early["generic_profile"].any()
+
+
+def test_a_leak_on_a_new_meter_raises_with_the_generic_profile_flag() -> None:
+    data, types = population(leak(10, 10.0), "A")
+    result = detect(data, detector=COLD, types=types)
+
+    alarm = result.alarms.filter(pl.col("meter_id") == "new").row(0, named=True)
+    assert (alarm["start"], alarm["raised_day"]) == (day(NEW), day(NEW + 6))
+    assert alarm["reason"] == "MIN_FLOW_ABOVE_BAND"
+    assert alarm["generic_profile"]
+    assert alarm["customer_type"] == "A"
+    assert result.alarms.filter(pl.col("meter_id") != "new").is_empty()
+
+
+def test_a_new_meter_far_from_its_profile_still_learns_its_own_band() -> None:
+    # A steady 4 l/h, above the profile's edge of 3 l/h, with min flow at zero every fifth day:
+    # runs of 4 days that break. While its band is mixed, their values enter it anyway.
+    days: list[Day] = [
+        (BASE_L_DAY + 96, 4.0, 4.0) if i % 5 else (BASE_L_DAY, 0.0, 0.0) for i in range(60)
+    ]
+    data, types = population(days, "A")
+    result = detect(data, detector=COLD, types=types)
+
+    new = of(result, "new")
+    assert result.alarms.is_empty()
+    assert not new.tail(30)["generic_profile"].any()
+    assert set(new.tail(30)["state"].to_list()) == {"WITHIN"}
+    assert new.head(5)["min_flow_use"].to_list()[1:] == ["IN_BAND"] * 4  # above, yet entered
+
+
+def test_a_new_meter_with_a_constant_flow_raises_once() -> None:
+    data, types = population([(BASE_L_DAY + 96, 4.0, 4.0)] * 60, "A")
+    result = detect(data, detector=COLD, types=types)
+
+    assert result.alarms["meter_id"].to_list() == ["new"]
+    assert result.alarms["end"].item() is None
