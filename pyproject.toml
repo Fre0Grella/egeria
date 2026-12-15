@@ -22,6 +22,9 @@ dev = [
     "types-openpyxl>=3.1.5.20261017",
     "types-psutil>=7.2.2.20261111",
 ]
+experiments = [
+    "mlflow>=3.18.1",
+]
 notebooks = [
     "altair>=6.3.0",
     "marimo>=0.25.2",
@@ -67,6 +70,7 @@ markers = [
 # Layers, from top to bottom: a module may import only from layers below it.
 [tool.importlinter]
 root_package = "egeria"
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "Layered architecture"
@@ -76,3 +80,10 @@ layers = [
     "egeria.eval | egeria.adapters",
     "egeria.core",
 ]
+
+[[tool.importlinter.contracts]]
+name = "MLflow only in the backtest"
+type = "forbidden"
+source_modules = ["egeria"]
+forbidden_modules = ["mlflow"]
+ignore_imports = ["egeria.app.backtest -> mlflow"]
