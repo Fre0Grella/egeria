@@ -30,7 +30,7 @@ def test_one_month(readings_dir: Path) -> None:
     series, _ = index_series(readings)
     daily = daily_consumption(midnight_index(series))
     night, _ = night_interval(readings)
-    inputs = detector_input(daily, night, daily_min_flow(readings)).collect()
+    inputs = detector_input(daily, night, daily_min_flow(readings)[0]).collect()
     print(f"detector input: {inputs.height} rows in {time.perf_counter() - started:.1f} s")
 
     assert DetectorInput.is_valid(inputs)

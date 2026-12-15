@@ -1,4 +1,5 @@
-"""Index series, midnight index, daily consumption and interval flow (design: consumption.md)."""
+"""Index series, midnight index, daily consumption, night interval and daily minimum flow
+(design: consumption.md)."""
 
 import math
 from bisect import bisect_right
@@ -77,19 +78,6 @@ class DailyConsumption(dy.Schema):
     spread_days = dy.Int16(nullable=False, min=1)  # 1 = both midnights known
     day_hours = dy.Int8(nullable=False, min=23, max=25)
     decrease = dy.Bool(nullable=False)
-    flagged = dy.Bool(nullable=False)
-    step = dy.Bool(nullable=False)
-
-
-class IntervalFlow(dy.Schema):
-    """Flow between consecutive current readings of the same segment."""
-
-    meter_id = dy.String(nullable=False)
-    start = dy.Datetime(nullable=False, time_zone=TIME_ZONE)
-    end = dy.Datetime(nullable=False, time_zone=TIME_ZONE)
-    litres = dy.Int64(nullable=False)
-    hours = dy.Float64(nullable=False, min_exclusive=0)
-    flow_l_h = dy.Float64(nullable=False)
     flagged = dy.Bool(nullable=False)
     step = dy.Bool(nullable=False)
 
@@ -620,41 +608,6 @@ def daily_consumption(index: dy.LazyFrame[MidnightIndex]) -> dy.LazyFrame[DailyC
     return DailyConsumption.validate(result, cast=True)
 
 
-def interval_flow(series: dy.LazyFrame[IndexSeries]) -> dy.LazyFrame[IntervalFlow]:
-    """Litres, real elapsed hours and flow between consecutive current readings of a segment.
-
-    The series is in time order per meter (`IndexSeries`), so no sort is needed here.
-    """
-    segment_key = [METER, "segment"]
-    intervals = (
-        # Steps of any reading, midnights included, before keeping the current readings.
-        series.with_columns(steps_so_far=pl.col("step").cum_sum().over(segment_key))
-        .filter(pl.col("reading_type") == CURRENT)
-        .with_columns(
-            end=pl.col("measured_at").shift(-1).over(segment_key),
-            litres=(pl.col("index_l").shift(-1) - pl.col("index_l")).over(segment_key),
-            # An interval carries the flag of the reading that closes it, and `step` when a register
-            # step lies inside it.
-            closing_flag=pl.col("flagged").shift(-1).over(segment_key),
-            step=(pl.col("steps_so_far").shift(-1) - pl.col("steps_so_far")).over(segment_key) > 0,
-        )
-        .filter(pl.col("end").is_not_null())
-        # Differences of zone-aware datetimes are real elapsed time, clock changes included.
-        .with_columns(hours=(pl.col("end") - pl.col("measured_at")).dt.total_microseconds() / 3.6e9)
-    )
-    result = intervals.select(
-        METER,
-        pl.col("measured_at").alias("start"),
-        "end",
-        "litres",
-        "hours",
-        (pl.col("litres") / pl.col("hours")).alias("flow_l_h"),
-        pl.col("closing_flag").alias("flagged"),
-        "step",
-    )
-    return IntervalFlow.validate(result, cast=True)
-
-
 # Night interval and daily minimum flow (#8) ---------------------------------------------------
 
 NIGHT, MIN_FLOW = ReadingType.NIGHT_INTERVAL.value, ReadingType.MIN_FLOW.value
@@ -665,8 +618,8 @@ NIGHT_OVERFLOW_L = 32_768
 class NightInterval(dy.Schema):
     """Litres used in the night window (02:00-05:00 local) of each meter and day."""
 
-    meter_id = dy.String(nullable=False)
-    day = dy.Date(nullable=False)
+    meter_id = dy.String(nullable=False, primary_key=True)
+    day = dy.Date(nullable=False, primary_key=True)
     litres = dy.Int64(nullable=False, min=0)
     window_hours = dy.Int8(nullable=False, min=2, max=4)
     implausible = dy.Bool(nullable=False)
@@ -684,14 +637,15 @@ class DailyMinFlow(dy.Schema):
 def night_interval(
     readings: dy.LazyFrame[Readings],
 ) -> tuple[dy.LazyFrame[NightInterval], dy.LazyFrame[Rejected]]:
-    """One night interval per meter and day; counter overflows are rejected (`OVERFLOW`)."""
+    """One night interval per meter and day; negative values (`NEGATIVE`) and counter overflows
+    (`OVERFLOW`) are rejected."""
     nights = readings.filter(pl.col("reading_type") == NIGHT)
     day = pl.col("measured_at").dt.date()
     # The 02:00-05:00 window holds the clock change: 2 hours in spring, 4 in autumn.
     day_hours = (_local_midnight(day + pl.duration(days=1)) - _local_midnight(day)).dt.total_hours()
     window_hours = (day_hours - 21).cast(pl.Int8)
     litres = pl.col("value").round(0).cast(pl.Int64)
-    kept = nights.filter(pl.col("value") < NIGHT_OVERFLOW_L).select(
+    kept = nights.filter(pl.col("value").is_between(0, NIGHT_OVERFLOW_L, closed="left")).select(
         METER,
         day.alias("day"),
         litres.alias("litres"),
@@ -699,22 +653,30 @@ def night_interval(
         # More than the window at Q4 of a DN15 meter, the same limit as register steps.
         (litres > window_hours.cast(pl.Int64) * STEP_FLOW_L_H).alias("implausible"),
     )
-    overflow = _rejected(
-        nights.filter(pl.col("value") >= NIGHT_OVERFLOW_L), RejectReason.OVERFLOW, NIGHT
+    rejected = pl.concat(
+        [
+            _rejected(nights.filter(pl.col("value") < 0), RejectReason.NEGATIVE, NIGHT),
+            _rejected(
+                nights.filter(pl.col("value") >= NIGHT_OVERFLOW_L), RejectReason.OVERFLOW, NIGHT
+            ),
+        ]
     )
-    return NightInterval.validate(kept, cast=True), Rejected.validate(overflow, cast=True)
+    return NightInterval.validate(kept, cast=True), Rejected.validate(rejected, cast=True)
 
 
-def daily_min_flow(readings: dy.LazyFrame[Readings]) -> dy.LazyFrame[DailyMinFlow]:
-    """The minimum of each meter's minimum-flow readings in a day, over all its serials."""
+def daily_min_flow(
+    readings: dy.LazyFrame[Readings],
+) -> tuple[dy.LazyFrame[DailyMinFlow], dy.LazyFrame[Rejected]]:
+    """The minimum of each meter's minimum-flow readings in a day, over all its serials; negative
+    values are rejected (`NEGATIVE`)."""
+    flows = readings.filter(pl.col("reading_type") == MIN_FLOW)
     # Copies of a reading collapse first, so `readings` counts reading times; copies that disagree
     # take part in the minimum like any reading.
     per_time = (
-        readings.filter(pl.col("reading_type") == MIN_FLOW)
-        .group_by(METER, "measured_at")
-        .agg(pl.col("value").min())
+        flows.filter(pl.col("value") >= 0).group_by(METER, "measured_at").agg(pl.col("value").min())
     )
     days = per_time.group_by(METER, pl.col("measured_at").dt.date().alias("day")).agg(
         min_flow_l_h=pl.col("value").min(), readings=pl.len().cast(pl.Int32)
     )
-    return DailyMinFlow.validate(days, cast=True)
+    negative = _rejected(flows.filter(pl.col("value") < 0), RejectReason.NEGATIVE, MIN_FLOW)
+    return DailyMinFlow.validate(days, cast=True), Rejected.validate(negative, cast=True)

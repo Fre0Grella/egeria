@@ -5,13 +5,12 @@ below (`workbook.allowed_rows`).
 """
 
 from collections.abc import Iterator
-from datetime import date, datetime
 from pathlib import Path
 
 import dataframely as dy
 import polars as pl
 
-from egeria.adapters.workbook import allowed_rows
+from egeria.adapters.workbook import allowed_rows, cell_date, cell_int, cell_text
 
 LETTERS_SHEET = "Dati"
 LEAK_REPORTS_SHEET = "Dati senza duplicati"
@@ -57,34 +56,13 @@ class LeakReports(Letters):
     leak_volume_m3 = dy.Int64(nullable=True)
 
 
-def _text(value: object) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.date().isoformat()
-    text = str(value).strip()
-    return text or None
-
-
-def _day(value: object) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if value is None:
-        return None
-    raise ValueError(f"expected a date, got {type(value).__name__}")
-
-
-def _integer(value: object) -> int | None:
-    return None if value is None else int(str(value))
-
-
 def _frame(rows: Iterator[dict[str, object]], dates: set[str], integers: set[str]) -> pl.DataFrame:
     def convert(name: str, value: object) -> object:
         if name in dates:
-            return _day(value)
+            return cell_date(value)
         if name in integers:
-            return _integer(value)
-        return _text(value)
+            return cell_int(value)
+        return cell_text(value)
 
     records = [{name: convert(name, value) for name, value in row.items()} for row in rows]
     return pl.DataFrame(records, infer_schema_length=None)

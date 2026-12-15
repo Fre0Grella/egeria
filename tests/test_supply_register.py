@@ -66,6 +66,14 @@ def test_a_meter_listed_twice_fails(tmp_path: Path) -> None:
         load_meter_profiles(register(tmp_path / "r.xlsx", [*ROWS, ROWS[0]]))
 
 
+def test_a_contract_start_that_is_not_a_date_fails(tmp_path: Path) -> None:
+    row = [*ROWS[0]]
+    row[HEADER.index("Data inizio")] = "02/05/2024"
+
+    with pytest.raises(ValueError, match="expected a date"):
+        load_meter_profiles(register(tmp_path / "r.xlsx", [row]))
+
+
 def test_missing_expected_column_fails(tmp_path: Path) -> None:
     wb = Workbook()
     sheet = wb.active

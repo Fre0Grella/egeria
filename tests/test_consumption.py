@@ -13,7 +13,6 @@ from egeria.core.consumption import (
     daily_consumption,
     daily_min_flow,
     index_series,
-    interval_flow,
     midnight_index,
     night_interval,
 )
@@ -281,14 +280,10 @@ def test_isolated_jump_is_a_step_and_the_series_goes_on() -> None:
         [(day(i, 12), 100.05 + i / 10 + (3_000 if i >= 5 else 0)) for i in range(9)]
     )
     index, rejected, daily = run(rows)
-    flow = flows(rows)
 
     assert rejected.is_empty()
     assert index["segment"].n_unique() == 1
     assert daily.filter("step")["day"].to_list() == [date(2026, 3, 6)]
-    stepped = flow.filter("step").select(local("start"), local("end"))
-    assert stepped.rows() == [(day(4, 12), day(5, 12))]
-    assert not flow.filter(~pl.col("step"))["flow_l_h"].gt(10).any()
 
 
 def test_sustained_high_flow_is_never_a_step() -> None:
@@ -302,7 +297,6 @@ def test_sustained_high_flow_is_never_a_step() -> None:
 
     assert not index["step"].any()
     assert not daily["step"].any()
-    assert not flows(rows)["step"].any()
 
 
 def test_jump_under_the_domestic_maximum_flow_is_not_a_step() -> None:
@@ -543,113 +537,6 @@ def test_a_series_that_never_goes_down_rejects_nothing(steps: list[int], noon: l
     assert daily["consumption_l"].sum() == index[-1] - index[0]
 
 
-# Interval flow (#7) ------------------------------------------------------------------------
-
-
-def flows(rows: list[Row]) -> pl.DataFrame:
-    series, _ = index_series(readings(rows))
-    return interval_flow(series).collect()
-
-
-def local(column: str) -> pl.Expr:
-    return pl.col(column).dt.replace_time_zone(None)
-
-
-def test_interval_flow_on_irregular_intervals() -> None:
-    rows = currents([(day(0, 6), 100.000), (day(0, 16), 100.050), (day(1, 4, 30), 100.075)])
-    flow = flows(rows)
-
-    assert flow.select(local("start"), local("end")).rows() == [
-        (day(0, 6), day(0, 16)),
-        (day(0, 16), day(1, 4, 30)),
-    ]
-    assert flow.select("litres", "hours", "flow_l_h").rows() == [(50, 10.0, 5.0), (25, 12.5, 2.0)]
-
-
-def test_midnight_readings_do_not_split_intervals() -> None:
-    rows = midnights([100.000, 100.200]) + currents([(day(0, 12), 100.100), (day(1, 12), 100.300)])
-    flow = flows(rows)
-
-    assert flow.select("litres", "hours").rows() == [(200, 24.0)]
-
-
-def test_missing_readings_lengthen_the_interval() -> None:
-    flow = flows(currents([(day(0, 12), 100.000), (day(3, 12), 100.600)]))
-
-    assert flow.select("litres", "hours").rows() == [(600, 72.0)]
-    assert flow["flow_l_h"].item() == pytest.approx(600 / 72)
-
-
-def test_interval_runs_past_a_too_close_reading() -> None:
-    rows = currents([(day(0, 10), 100.000), (day(0, 10, 3), 100.002), (day(0, 20), 100.050)])
-    flow = flows(rows)
-
-    assert flow.select(local("start"), local("end"), "litres").rows() == [
-        (day(0, 10), day(0, 20), 50)
-    ]
-
-
-def test_interval_runs_past_a_rejected_dip() -> None:
-    rows = currents([(day(0, 6), 100.000), (day(0, 12), 99.000), (day(0, 18), 100.060)])
-    flow = flows(rows)
-
-    assert flow.select("litres", "hours").rows() == [(60, 12.0)]
-
-
-@pytest.mark.parametrize(
-    ("start", "end", "hours"),
-    [
-        (datetime(2026, 3, 28, 22), datetime(2026, 3, 29, 4), 5.0),  # clocks go forward
-        (datetime(2026, 10, 24, 22), datetime(2026, 10, 25, 4), 7.0),  # clocks go back
-    ],
-)
-def test_hours_are_real_across_clock_changes(start: datetime, end: datetime, hours: float) -> None:
-    flow = flows(currents([(start, 100.000), (end, 100.070)]))
-
-    assert flow["hours"].item() == hours
-    assert flow["flow_l_h"].item() == 70 / hours
-
-
-def test_no_interval_across_a_serial_change() -> None:
-    rows = currents([(day(0, 12), 100.000), (day(1, 12), 100.100)])
-    rows += currents([(day(2, 12), 5.000), (day(3, 12), 5.200)], serial="T")
-    flow = flows(rows)
-
-    assert flow.select(local("start"), "litres").rows() == [(day(0, 12), 100), (day(2, 12), 200)]
-
-
-def test_interval_carries_the_flag_at_its_end() -> None:
-    # A current reading at noon, 100 l a day from 1 April, 1 m³ one-reading dips on days 10, 20, 30.
-    start = datetime(2026, 4, 1)
-    dips = {10, 20, 30}
-    flow = flows(
-        currents([(day(i, 12, start=start), 100 + i / 10 - (i in dips)) for i in range(40)])
-    )
-
-    flagged = {(e - start).days for e in flow.filter("flagged").select(local("end"))["end"]}
-    # The flag is on from the third drop (day 30, itself rejected).
-    assert flagged == set(range(31, 40))
-
-
-@settings(max_examples=60, deadline=None)
-@given(
-    steps=st.lists(
-        st.tuples(st.integers(60, 72 * 60), st.integers(0, 3000)), min_size=1, max_size=40
-    )
-)
-def test_interval_flow_is_conserved(steps: list[tuple[int, int]]) -> None:
-    """Litres and hours of the intervals add up to the span of the current readings."""
-    at, litres, points = datetime(2026, 4, 1, 7), 100_000, [(datetime(2026, 4, 1, 7), 100.0)]
-    for minutes, used in steps:
-        at, litres = at + timedelta(minutes=minutes), litres + used
-        points.append((at, litres / 1000))
-    flow = flows(currents(points))
-
-    assert flow.height == len(steps)
-    assert flow["litres"].sum() == litres - 100_000
-    assert flow["hours"].sum() == pytest.approx((at - points[0][0]).total_seconds() / 3600)
-
-
 # Night interval and daily minimum flow (#8) ---------------------------------------------------
 
 NIGHT, MIN_FLOW = "night_interval", "min_flow"
@@ -691,6 +578,19 @@ def test_overflowing_night_value_is_rejected() -> None:
     assert rejections(rejected) == [("night_interval", 32_768.0, "overflow")]
 
 
+def test_negative_night_value_is_rejected() -> None:
+    li, rejected = nights([night(date(2026, 3, 1), -3.0), night(date(2026, 3, 2), 12.0)])
+
+    assert li["litres"].to_list() == [12]
+    assert rejections(rejected) == [("night_interval", -3.0, "negative")]
+
+
+def test_two_night_values_for_one_day_fail() -> None:
+    # The detector needs one row per meter and day: a resent night value fails loudly.
+    with pytest.raises(Exception, match="primary_key"):
+        nights([night(date(2026, 3, 1), 12.0), night(date(2026, 3, 1), 12.0)])
+
+
 @pytest.mark.parametrize(
     ("on", "litres", "implausible"),
     [
@@ -709,7 +609,15 @@ def test_implausible_night_volume_follows_the_window(
 
 
 def min_flows(rows: list[Row]) -> pl.DataFrame:
-    return daily_min_flow(readings(rows)).collect().sort("meter_id", "day")
+    return daily_min_flow(readings(rows))[0].collect().sort("meter_id", "day")
+
+
+def test_negative_min_flow_is_rejected() -> None:
+    rows = [("A", "S", MIN_FLOW, day(0, 6), -1.0), ("A", "S", MIN_FLOW, day(0, 14), 4.0)]
+    flows, rejected = daily_min_flow(readings(rows))
+
+    assert flows.collect().select("min_flow_l_h", "readings").rows() == [(4.0, 1)]
+    assert rejections(rejected.collect()) == [("min_flow", -1.0, "negative")]
 
 
 def test_daily_min_flow_is_the_lowest_reading_of_the_day() -> None:

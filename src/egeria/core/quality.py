@@ -7,11 +7,8 @@ measures how often each anomaly occurs.
 import dataframely as dy
 import polars as pl
 
+from egeria.core.consumption import NIGHT_OVERFLOW_L
 from egeria.core.readings import Readings, ReadingType
-
-# Documented as the Li overflow value; the extraction also holds larger values, so this is a
-# threshold to watch rather than a known limit.
-NIGHT_INTERVAL_OVERFLOW = 32768.0
 
 
 def anomaly_counts(readings: dy.LazyFrame[Readings]) -> pl.DataFrame:
@@ -26,7 +23,7 @@ def anomaly_counts(readings: dy.LazyFrame[Readings]) -> pl.DataFrame:
         negative=(pl.col("value") < 0).sum(),
         night_interval_overflow=(
             (pl.col("reading_type") == ReadingType.NIGHT_INTERVAL.value)
-            & (pl.col("value") >= NIGHT_INTERVAL_OVERFLOW)
+            & (pl.col("value") >= NIGHT_OVERFLOW_L)
         ).sum(),
     )
     per_key = (

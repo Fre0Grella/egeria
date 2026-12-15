@@ -135,9 +135,12 @@ def compute(root: Path, start: date, end: date) -> dict[str, pl.DataFrame]:
     series_lf, rejected_lf = index_series(readings, batches=batches)
     series, rejected = series_lf.collect(), rejected_lf.collect()
     daily = daily_consumption(midnight_index(series.lazy())).collect()
-    li_lf, overflow_lf = night_interval(readings)
-    li, lmin, overflow = pl.collect_all([li_lf, daily_min_flow(readings), overflow_lf])
-    reasons, measures = cleaning(series, pl.concat([rejected, overflow]))
+    li_lf, li_rejected_lf = night_interval(readings)
+    lmin_lf, lmin_rejected_lf = daily_min_flow(readings)
+    li, lmin, li_rejected, lmin_rejected = pl.collect_all(
+        [li_lf, lmin_lf, li_rejected_lf, lmin_rejected_lf]
+    )
+    reasons, measures = cleaning(series, pl.concat([rejected, li_rejected, lmin_rejected]))
     del series, rejected
     computed = datetime.now().strftime("%Y-%m-%d %H:%M")
     summary = pl.DataFrame(

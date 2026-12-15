@@ -5,6 +5,7 @@ column never enters a data frame, and a new or renamed column is left out until 
 """
 
 from collections.abc import Iterator, Mapping
+from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -26,3 +27,26 @@ def allowed_rows(path: Path, sheet: str, columns: Mapping[str, str]) -> Iterator
             yield {target: row[i] for target, i in positions.items()}
     finally:
         workbook.close()
+
+
+def cell_text(value: object) -> str | None:
+    """A cell as trimmed text, a date as ISO text; empty is None."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    text = str(value).strip()
+    return text or None
+
+
+def cell_date(value: object) -> date | None:
+    """A date cell; anything else but an empty cell fails instead of being dropped."""
+    if isinstance(value, datetime):
+        return value.date()
+    if value is None:
+        return None
+    raise ValueError(f"expected a date, got {type(value).__name__}")
+
+
+def cell_int(value: object) -> int | None:
+    return None if value is None else int(str(value))

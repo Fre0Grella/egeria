@@ -96,6 +96,16 @@ def test_every_meter_day_of_any_series_is_kept_once() -> None:
     assert out.row(0) == ("a", D1, 100.0, 1, 1.0, 1.0)
 
 
+def test_two_rows_for_one_meter_and_day_fail() -> None:
+    # The band updates each meter once a day: a second row would be lost without an error.
+    frame = pl.DataFrame(
+        {"meter_id": ["a", "a"], "day": [D1, D1], "night_l_h": [1.0, 2.0]}
+    ).with_columns(consumption_l_day=None, spread_days=None, min_flow_l_h=None)
+
+    with pytest.raises(Exception, match="primary_key"):
+        DetectorInput.validate(frame, cast=True)
+
+
 def alarm(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "meter_id": "m",

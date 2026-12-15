@@ -1,7 +1,7 @@
 # Design: consumption series
 
 Status: approved (2026-11-03); midnight index and daily consumption implemented (#6), interval flow
-implemented (#7), night interval and daily minimum flow implemented (#8). Revision
+implemented (#7) and removed (2026-12-15, see *Interval flow*), night interval and daily minimum flow implemented (#8). Revision
 approved (2026-11-06, #6): one index series of current and midnight readings, drop rule, transducer
 flag (sections marked *revised*). Revision approved (2026-11-14, #7): register steps, rises and
 persistent drops alike, are marked `step` and never start a segment; segments start only at a serial
@@ -17,7 +17,6 @@ use directly:
 | --- | --- | --- |
 | Midnight index | meter, day | midnight readings (L1) |
 | Daily consumption | meter, day | consecutive midnight indices |
-| Interval flow | meter, interval between two current readings | current readings (L0) |
 | Night interval | meter, day | night interval readings (Li) |
 | Daily minimum flow | meter, day | minimum flow readings (Lmin) |
 
@@ -85,16 +84,15 @@ Timestamps are Europe/Rome local time (see `../architecture.md`, constraints).
 All functions live in `egeria.core`, take and return dataframely-typed lazy frames, and do no I/O.
 
 *Revised:* current and midnight readings are cleaned together into one index series, which both
-`midnight_index` and `interval_flow` read, so every rejection is reported once.
+`midnight_index` reads, so every rejection is reported once.
 
 ```python
 def batches_for(readings: int, available_bytes: int, share: float = 0.5) -> int
 def index_series(readings: LazyFrame[Readings], batches: int = 1) -> tuple[LazyFrame[IndexSeries], LazyFrame[Rejected]]
 def midnight_index(series: LazyFrame[IndexSeries]) -> LazyFrame[MidnightIndex]
 def daily_consumption(index: LazyFrame[MidnightIndex]) -> LazyFrame[DailyConsumption]
-def interval_flow(series: LazyFrame[IndexSeries]) -> LazyFrame[IntervalFlow]
 def night_interval(readings: LazyFrame[Readings]) -> tuple[LazyFrame[NightInterval], LazyFrame[Rejected]]
-def daily_min_flow(readings: LazyFrame[Readings]) -> LazyFrame[DailyMinFlow]
+def daily_min_flow(readings: LazyFrame[Readings]) -> tuple[LazyFrame[DailyMinFlow], LazyFrame[Rejected]]
 ```
 
 | Schema | Columns |
@@ -102,7 +100,6 @@ def daily_min_flow(readings: LazyFrame[Readings]) -> LazyFrame[DailyMinFlow]
 | `IndexSeries` | `meter_id`, `device_serial`, `measured_at` (datetime, Rome), `reading_type` (current or midnight), `index_l` (Int64, litres), `copies` (Int32, 1 for current readings), `segment` (Int32, a new one at each serial change), `flagged` (bool), `step` (bool, *steps*) |
 | `MidnightIndex` | `meter_id`, `device_serial`, `day` (date of the midnight), `index_l` (Int64, litres), `copies` (Int32), `segment` (Int32), `flagged` (bool), `step` (bool: a register step since the previous midnight, *steps*) |
 | `DailyConsumption` | `meter_id`, `day`, `consumption_l` (Int64), `spread_days` (Int16, 1 = no gap), `day_hours` (Int8: 23, 24 or 25), `decrease` (bool), `flagged` (bool), `step` (bool, *steps*) |
-| `IntervalFlow` | `meter_id`, `start`, `end` (datetimes, Rome), `litres` (Int64), `hours` (Float64), `flow_l_h` (Float64), `flagged` (bool), `step` (bool, *steps*) |
 | `NightInterval` | `meter_id`, `day`, `litres` (Int64), `window_hours` (Int8: 2, 3 or 4), `implausible` (bool) |
 | `DailyMinFlow` | `meter_id`, `day`, `min_flow_l_h` (Float64), `readings` (Int32) |
 | `Rejected` | `meter_id`, `reading_type`, `measured_at`, `value`, `reason` (enum below) |
@@ -230,8 +227,8 @@ would mark a third of the meters above 10 m³ a day. The blind spot: a one-off e
 lasting a single interval between two quiet ones; it is marked, and stays visible as a step.
 
 The step changes no value. It is carried to `MidnightIndex` (a step since the previous midnight),
-`DailyConsumption` (the day, or every day of a spread gap, whose consumption holds the step) and
-`IntervalFlow` (a step inside the interval). The phantom volume therefore stays in the raw series:
+and `DailyConsumption` (the day, or every day of a spread gap, whose consumption holds the step).
+The phantom volume therefore stays in the raw series:
 the detector excludes step days from its band and from scoring (#10), and anything that sums
 consumption (reports, thesis totals) must skip them too. A permanent offset touches only that one
 day, because consumption after the step is the same as before.
@@ -255,8 +252,7 @@ repair). With these values 93 transducers are flagged at some point, on 0.10% of
 single drop is too common to mean anything (216 transducers have exactly one).
 
 The flag changes no value. It is carried to `MidnightIndex` (flag at the midnight),
-`DailyConsumption` (flag of the midnight that closes the day, or its gap) and `IntervalFlow` (flag at the end of
-the interval). What a detector does with it is the detector's decision (see non-goals).
+and `DailyConsumption` (flag of the midnight that closes the day, or its gap). What a detector does with it is the detector's decision (see non-goals).
 
 ### Midnight index (#6)
 
@@ -283,6 +279,12 @@ and `step` when a register step happened since the previous midnight of the segm
   as register steps, and other implausible values are a detector concern once meter class is known.
 
 ### Interval flow (#7)
+
+*Removed 2026-12-15.* No pipeline read it. Checked as a third source for the minimum flow (the
+lowest interval of a day bounds any continuous flow): it contradicts the reported minimum flow on
+486 of 662,774 days where the night agrees, and capping at it moves the band from 8,702 to 8,701
+alarms with the same labelled leaks raised. The current readings still feed the index series. The
+design below and its results (2026-11-13) are kept as history.
 
 - Consecutive current readings of the same segment of the index series give litres, real elapsed
   hours (computed in UTC, so clock changes are handled) and flow in l/h.

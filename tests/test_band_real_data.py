@@ -61,7 +61,7 @@ def test_whole_history(readings_dir: Path) -> None:
     del series
     night, _ = night_interval(readings)
     inputs = DetectorInput.validate(
-        detector_input(daily.lazy(), night, daily_min_flow(readings)).collect(), cast=True
+        detector_input(daily.lazy(), night, daily_min_flow(readings)[0]).collect(), cast=True
     )
     del daily
     path = readings_dir.parent / "clean" / "meters.parquet"

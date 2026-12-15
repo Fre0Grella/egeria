@@ -18,7 +18,6 @@ from egeria.core.consumption import (
     daily_consumption,
     daily_min_flow,
     index_series,
-    interval_flow,
     midnight_index,
     night_interval,
 )
@@ -102,36 +101,10 @@ def test_whole_history(readings_dir: Path) -> None:
     )
     assert mismatched.is_empty()
 
-    # Interval flow through aggregates, one lazy query: the 27.7 M intervals are never held.
-    flow = interval_flow(series.lazy()).select(
-        intervals=pl.len(),
-        decreases=(pl.col("litres") < 0).sum(),
-        flagged=pl.col("flagged").sum(),
-        steps=pl.col("step").sum(),
-        litres=pl.col("litres").sum(),
-    )
-    # Conservation: interval litres add up to last minus first current reading of each segment.
-    time = pl.col("measured_at")
-    spans = (
-        series.lazy()
-        .filter(pl.col("reading_type") == "current_reading")
-        .group_by("meter_id", "segment")
-        .agg(span=pl.col("index_l").get(time.arg_max()) - pl.col("index_l").get(time.arg_min()))
-        .select(pl.col("span").sum())
-    )
-    flow_totals, span_total = pl.collect_all([flow, spans])
-    assert flow_totals.row(0, named=True) == {
-        "intervals": 27_720_197,
-        "decreases": 26_057,
-        "flagged": 20_084,
-        "steps": 214,
-        "litres": span_total.item(),
-    }
-
     # Night interval and daily minimum flow (#8). Collected first: three fast outputs of one scan.
     del series, rejected, index
     li_lf, overflow_lf = night_interval(readings)
-    li, lmin, overflow = pl.collect_all([li_lf, daily_min_flow(readings), overflow_lf])
+    li, lmin, overflow = pl.collect_all([li_lf, daily_min_flow(readings)[0], overflow_lf])
     assert (li.height, li["implausible"].sum(), overflow.height) == (13_532_245, 37, 39)
     assert (lmin.height, lmin["readings"].sum()) == (10_447_419, 21_698_757)
     # Consistency with daily consumption, on days without a gap or a register step: at least 99%.

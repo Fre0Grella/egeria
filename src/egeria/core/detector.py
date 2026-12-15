@@ -32,8 +32,9 @@ class DetectorInput(dy.Schema):
     """One row per meter and day in any of the series, each signal in a unit that does not depend on
     the length of the day."""
 
-    meter_id = dy.String(nullable=False)
-    day = dy.Date(nullable=False)
+    # One row per meter and day: the band updates each meter once a day.
+    meter_id = dy.String(nullable=False, primary_key=True)
+    day = dy.Date(nullable=False, primary_key=True)
     # l/day, normalised to 24 hours; null when missing, on a register step or a flagged transducer.
     consumption_l_day = dy.Float64(nullable=True)
     # Days of the gap the consumption was spread over (1 = no gap); null with the consumption.

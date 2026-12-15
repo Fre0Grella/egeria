@@ -5,13 +5,12 @@ The register holds customers' names, addresses and coordinates: only the columns
 start).
 """
 
-from datetime import date, datetime
 from pathlib import Path
 
 import dataframely as dy
 import polars as pl
 
-from egeria.adapters.workbook import allowed_rows
+from egeria.adapters.workbook import allowed_rows, cell_date, cell_int, cell_text
 from egeria.core.detector import MeterProfile
 
 # The sheet name as Dynamics exports it, cut at 30 characters.
@@ -26,23 +25,14 @@ REGISTER_COLUMNS = {
 }
 
 
-def _text(value: object) -> str | None:
-    text = None if value is None else str(value).strip()
-    return text or None
-
-
-def _day(value: object) -> date | None:
-    return value.date() if isinstance(value, datetime) else None
-
-
 def load_meter_profiles(path: Path) -> dy.DataFrame[MeterProfile]:
     """One profile per meter; rows without a meter id are dropped."""
     records = [
         {
-            "meter_id": _text(row["meter_id"]),
-            "customer_type": _text(row["customer_type"]),
-            "people": None if row["people"] is None else int(str(row["people"])),
-            "contract_start": _day(row["contract_start"]),
+            "meter_id": cell_text(row["meter_id"]),
+            "customer_type": cell_text(row["customer_type"]),
+            "people": cell_int(row["people"]),
+            "contract_start": cell_date(row["contract_start"]),
         }
         for row in allowed_rows(path, REGISTER_SHEET, REGISTER_COLUMNS)
     ]
