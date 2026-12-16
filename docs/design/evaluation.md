@@ -1,6 +1,7 @@
 # Design: evaluation protocol
 
-Status: draft
+Status: approved (2026-12-15); revised the same day: tuning by search on net value, Smart Metering
+comparison, six verdicts, first review before the search
 Issue: #15 (to be implemented by #17, #18, #19, #20)
 
 ## Goals and non-goals
@@ -15,7 +16,7 @@ Issue: #15 (to be implemented by #17, #18, #19, #20)
   a selection rule written here before the test third is looked at; the test third is scored once.
 - **Data delay:** every result as a band from the best case (data of a day known the next morning)
   to the worst (three days late).
-- The same functions serve the tuning sweep (#19), the final report (#20) and later the product's
+- The same functions serve the tuning search (#19), the final report (#20) and later the product's
   monitoring.
 
 **Non-goals.** Running the detector (`detector.md`); replaying the arrival of every reading (the
@@ -94,6 +95,8 @@ class Protocol:
     tolerance_days: int = 14              # an alarm this early before a leak's start still counts
     delays: tuple[int, ...] = (1, 3)      # days from a day to when its alarm is seen
     budget: int = 20                      # alarms a technician can check in a day
+    tariff_eur_m3: float = 3.0            # placeholder until Aset gives the real values
+    check_eur: float = 1.0                # placeholder: from an estimated hourly wage
     negative_window: tuple[int, int] = (60, 14)  # days before / after a letter, for negatives
 
 def match(alarms: dy.DataFrame[Alarms], labels: dy.DataFrame[LabelCoverage],
@@ -105,6 +108,21 @@ def metrics(matches: Matches, shown: dy.DataFrame[ShownAlarms], meters_active: p
 class Matches(NamedTuple):
     leaks: dy.DataFrame[LeakMatches]      # one row per label
     alarms: dy.DataFrame[AlarmMatches]    # one row per alarm
+
+@dataclass(frozen=True)
+class GroupCuts:                          # fixed once, from the tune period (*Precision*)
+    severity_l_day: tuple[float, float]   # terciles
+    duration_days: float                  # median
+
+def group_cuts(alarms: dy.DataFrame[AlarmMatches]) -> GroupCuts
+def review_sample(alarms: dy.DataFrame[AlarmMatches], cuts: GroupCuts, size: int,
+                  seed: int) -> dy.DataFrame[ReviewSample]
+def review_precision(alarms: dy.DataFrame[AlarmMatches], verdicts: dy.DataFrame[Verdicts],
+                     cuts: GroupCuts) -> dy.DataFrame[GroupPrecision]
+def estimate(alarms: dy.DataFrame[AlarmMatches], shown: dy.DataFrame[ShownAlarms],
+             precision: dy.DataFrame[GroupPrecision], protocol: Protocol) -> dy.DataFrame[Metrics]
+def smart_metering(episodes: pl.DataFrame, labels: dy.DataFrame[LabelCoverage],
+                   protocol: Protocol) -> dy.DataFrame[Metrics]
 ```
 
 | Schema | Columns |
@@ -112,10 +130,16 @@ class Matches(NamedTuple):
 | `ShownAlarms` | the `Alarms` columns, `seen_day` (Date: `raised_day` + delay, later when the budget is full), `rank` (Int32, by severity within the day it was raised) |
 | `LeakMatches` | the `LabelCoverage` columns, `period` (enum `tune`, `test`), `first_raised` (Date, null if missed), `alarms` (Int32, alarms matched to it) |
 | `AlarmMatches` | the `Alarms` columns, `period`, `category` (enum `LEAK`, `NO_LEAK`, `ANOMALOUS_CONSUMPTION`, `UNCERTAIN`, `LABELLED_METER`, `UNLABELLED_METER`), `label_kind` (the matched label's kind, null without one) |
+| `ReviewSample` | `meter_id`, `start` (the alarm's key), `group` (String), `group_size` (Int32), `draw` (Int32: order of the draw, so a session that ends early is still a random sample) |
+| `Verdicts` | `meter_id`, `start`, `verdict` (enum `HIDDEN_LEAK`, `CONSTANT_LEAK`, `TOO_SMALL`, `ANOMALOUS_CONSUMPTION`, `FALSE_ALARM`, `UNCERTAIN`: the review app's six buttons), `session` (Int8), `reviewed_on` (Date), `source` (the `LabelSource`) |
+| `GroupPrecision` | `group`, `group_size` (Int32), `reviewed`, `leaks`, `too_small`, `not_leaks`, `uncertain` (Int32), `precision`, `low`, `high` (Float64: Wilson 95%) |
 | `Metrics` | `period`, `delay` (Int8), `metric` (String), `group` (String: a kind, a source or `all`), `value` (Float64), `n` (Int32: the count it is computed on) |
 
 `Metrics` is long so that a run logs it to MLflow as it is and a report pivots it; every metric
 carries the count it rests on.
+
+The verdicts are data, not experiments: they live in `data/labels/verdicts.parquet`, written by the
+review app, and a run logs only the file's hash.
 
 ## Design
 
@@ -175,9 +199,13 @@ Per period, per delay, per leak kind and per label source:
 | Water before the letter | Σ `severity_l_day` × days from `seen_day` to `sent_on`, in m³ | What calling at the alarm could save; a lower bound, as severity is |
 | Load | Alarms seen a day: mean, 95th percentile, max, days over budget; per 1,000 meters with data that day | The technician's time; per 1,000 meters so periods with different fleets compare |
 | Composition | Alarms by category | What the load is made of |
+| Precision, lower bound | `LEAK` alarms / alarms | What the labels alone can show |
 | Labelled negatives | No leak / anomalous consumption letters with an alarm in `negative_window` | The only false alarms the labels show |
 | Fragmentation | Leaks with more than one alarm | Extra load on one leak |
 | Misses | The list of missed leaks, with their source | Read by hand, not averaged |
+| Precision, by review | Alarms that are leaks / alarms, estimated per group (*Precision*) | How much of the load is real leaks, the reported and the unreported |
+| Unreported leaks found | Estimated leak alarms outside every label, a day, and their water in m³ | What Egeria adds to what Aset already finds |
+| Net value | Water saved × `tariff_eur_m3` − alarms × `check_eur`, in € a day | The tuning objective (*Tuning*): one number Aset can read, which prices the load in |
 
 Recall and the shares carry a 95% interval from a bootstrap over meters (a meter with several
 labels is resampled whole). At about 290 hidden leaks per period the interval on recall is about
@@ -199,13 +227,26 @@ log).
 
 1. **Curve with the labels as they are:** recall and precision against `k`, the precision/recall
    curve (one point per `k`) and alarms a day. The precision here is the lower bound.
-2. **Groups:** the unlabelled alarms grouped by type (main reason, minimum flow level, duration,
-   severity, customer type), by clustering or simple rules.
-3. **Random sample per group**, more alarms to the large groups and the minimum flow ones, reviewed
-   by Marco with a technician (about 30 alarms an hour). Verdicts: leak (hidden or constant), not a
-   leak, ambiguous.
-4. **Estimate:** precision per group with a Wilson 95% interval, weighted by group size, reported
-   next to the lower bound. Ambiguous alarms are left out of the estimate but counted per group, and
+2. **Groups:** the alarms outside a leak or negative label (`UNCERTAIN`, `LABELLED_METER`,
+   `UNLABELLED_METER`) are grouped by rules, with the bands set by the data rather than by hand:
+   main reason (minimum flow or other) × severity (`severity_l_day` terciles) × duration (`end` −
+   `start`, to the end of history while open; below or above the median), so 12 groups. The cuts
+   are computed once on the tune period's alarms of the current band (k = 3, *Order of work*) and then
+   frozen (`GroupCuts`), so the groups of the second session are the same as the first's. If the
+   model stops raising on reasons other than minimum flow (`detector-ideas.md`, idea 1), the groups
+   fall to 6.
+3. **Random sample per group**, reviewed by Marco with a technician (about 30 alarms an hour, so
+   about 100 alarms in a half-day session). At least 5 alarms per group; the rest is shared in
+   proportion to group size, with the minimum flow groups counted double. The sample is drawn with
+   a fixed seed and in a random order (`draw`), so the alarms reviewed when a session ends early
+   are still a random sample of each group. Verdicts are the review app's six: hidden leak,
+   constant leak and too small are leaks; anomalous consumption and false alarm are not; uncertain
+   is ambiguous.
+4. **Estimate:** precision per group with a Wilson 95% interval; the whole load's precision is the
+   stratified estimate (each group weighted by its size), with its interval from the per-group
+   variances, reported next to the lower bound. Too small is a real leak, but not one worth a call:
+   precision is given with and without it, and in the net value its small water makes it count for
+   little on its own. Uncertain alarms are left out of the estimate but counted per group, and
    precision is given twice, with all of them as leaks and all as not leaks. Combined with the
    `LEAK` alarms it gives an estimate of the whole load: how many alarms a day are leaks, and how
    many of those leaks Aset never wrote about.
@@ -224,29 +265,75 @@ to the labels with a source column. **Recall is computed on the original labels*
 recall on them is optimistic by construction. Leaks missed by both Aset and the detector stay
 unknown, and the thesis says so.
 
-**Which `k`.** The current one (3), plus at most one higher; never lower, since the model is already
-too sensitive to small leaks. Verdicts at the current `k` are reused at the higher one by matching
-alarms on meter and overlapping period (checked by hand on a sample: the band is recursive and
-dates can move); only the alarms that exist only at the higher `k` are reviewed.
+**Precision of a configuration nobody reviewed.** The search (*Tuning*) tries about 150
+configurations, and none can be reviewed one by one. Each configuration's alarms fall into the same
+groups (`GroupCuts` are frozen), so its precision is estimated from the reviewed groups' precision,
+weighted by its own alarms per group; an alarm that overlaps a reviewed one (same meter,
+overlapping period) takes its verdict instead. This assumes a group's precision does not depend on
+the parameters. The second session tests it: its fresh sample of the frozen model gives the group
+precisions again, and a group that moved outside the first session's interval is reported.
 
-**Smart Metering's log.** Marco has the complete log of the fixed-threshold alarms. Metrics computed
-from it (alarms to check, leaks caught) measure the gain over that filter, not the quality of the
-alarms: quality is the precision/recall curve and the review above.
+**Which `k`.** Never below 3, since the model is already too sensitive to small leaks; the search
+covers 3 to 5. The label-only curve (step 1) spans 2 to 5: it is cheap and shows the trade-off.
+
+**Smart Metering's log.** Marco has the complete log of the fixed-threshold rule (*Consumo
+Anomalo*: 02:00–05:00 volume over 90 L, 200 L from 2025-12). It is the reference system of the
+thesis and of the report to Aset, scored with `smart_metering` on the same periods: episodes a day
+to check, the share that last one day or have minimum flow at zero, letters caught and how early,
+technician hours and €; and, from the labels and the review, leaks Egeria finds that the rule never
+flagged and labelled leaks the rule flagged that Egeria misses. The rule's recall on the letters is
+100% by construction, since the letters come from its log: Egeria's comparison is on load, delay
+and the leaks the rule never flagged. The log is neither a label set (most of its episodes are
+blips) nor part of the review sample (Marco, 2026-12-15: review time goes to Egeria's alarms).
 
 ### Tuning (#19)
 
-On the tune period only, with d = 3 (the worst case, so the choice holds when data are late):
+On the tune period only, with d = 3 (the worst case, so the choice holds when data are late).
 
-1. Keep the configurations whose load per 1,000 meters, projected to today's fleet of about
-   18,000 meters, stays within the budget on 95% of days. The defaults sit at the edge: 21.5
-   alarms on the 95th-percentile tune day, 9.7 on the mean (*Facts*).
-2. Among those, take the one with the highest hidden-leak recall; within 2 points of it (the
-   bootstrap interval), prefer the fewest labelled negatives, then the shortest detection delay.
+**Search.** The parameters are continuous or nearly so, so a grid is the wrong tool: an Optuna
+search (TPE, about 150 trials, about a minute each, so a night) over
 
-The recall/precision curve against `k` on the tune period shows the trade-off; the rule above picks
-the point. The sweep covers `k` (2 to 4), `window` (30, 60, 90), `persistence` (5, 7, 14) and the fast-raise
-pair (`detector.md`, *Parameters*), each run logged to MLflow with its configuration, data hash,
-hash of the labels and review verdicts, and git commit. The chosen configuration and the reason are recorded in `detector.md` (#19).
+| Parameter | Range |
+| --- | --- |
+| `k` | 3 to 5, continuous |
+| `window` | 20 to 120 eligible days |
+| `persistence` | 3 to 21 days |
+| `persistence_min` | 2 to `persistence` − 1 days |
+| `fast_volume_l` | 500 to 5,000 L, log scale |
+
+Each trial is an MLflow run with its configuration, data hash, hash of the labels and the
+verdicts, and git version. Optuna joins MLflow in the `experiments` group.
+
+**Objective: net value in € a day.** Water saved by the estimated leak alarms (severity × days from
+`seen_day` to the letter, or to the end of the episode for a leak nobody wrote about) times
+`tariff_eur_m3`, minus the alarms seen times `check_eur`. Recall alone always prefers the lowest
+`k`; the net value prices the load in, so it picks the alarm count itself. The euros are
+placeholders until Aset gives the tariff it loses and the real cost of a check (Marco will ask).
+The load is reported for every trial against the `budget` of 20 a day, as a reference line, not a
+filter (Marco, 2026-12-15: find the best model first, then look at how many alarms it gives).
+
+**Choice: the plateau, not the peak.** Recall carries about ±3.5 points of noise, so neighbouring
+trials that differ by less are the same. The chosen configuration is the centre of the region
+whose net value is within the bootstrap interval of the best, read from a sensitivity plot (net
+value against each parameter); hidden-leak recall must not fall below the default's by more than
+its interval. The choice and the reason are recorded in `detector.md`.
+
+Before the first session there is no precision to estimate, so a search then only maps recall
+against load.
+
+### Order of work
+
+1. Stratified sample of the current band (k = 3) in the review app; `GroupCuts` frozen on it.
+2. First review session on the tune period, with the questions for Aset (budget, what is worth a
+   call, how leak starts are reconstructed). Its systematic false alarms decide the model changes
+   (`detector-ideas.md`), each revising `detector.md` first. Meanwhile: matching and metrics (#18)
+   and the backtest harness (#17).
+3. The search (#19) on the changed model, with the first session's group precisions; the model is
+   frozen.
+4. Second review session: a fresh sample of the frozen model's test-period alarms, drawn once,
+   reviewed blind.
+5. Final run (#20): the test period scored once, recall on the original labels, precision by
+   review, the Smart Metering comparison.
 
 ### Running it
 
@@ -254,7 +341,7 @@ The detector runs once per configuration over the whole history (about a minute)
 metrics run on the alarms (seconds). The backtest harness (#17) reads a Pydantic configuration
 (detector parameters and `Protocol`), runs the detector, computes `Metrics` for both delays and
 both periods, and logs everything to the local MLflow. The test-period rows are logged only by the
-final run (#20); the sweep logs the tune period.
+final run (#20); the search logs the tune period.
 
 ## Alternatives considered
 
@@ -266,7 +353,11 @@ final run (#20); the sweep logs the tune period.
 | A tolerance of 30 or 60 days before the start | The extra matches are mostly alarms well before the start, likely separate episodes |
 | Random or per-meter split | Sees the future (decision log, 2026-10-12) |
 | Tuning on both delays, or on the best case | A choice that holds only with timely data would fail on late days |
-| A single score (F1, a weighted sum) to tune on | Precision is unknown during tuning; a load limit and recall are what Aset can read |
+| F1 or recall to tune on | F1 needs a precision the labels cannot give; recall alone always prefers the lowest `k` |
+| Load as a hard limit on tuning | It would choose for Aset before seeing what the extra alarms are worth; the net value prices them, and the load is reported |
+| A grid over the parameters | `k` and the fast-raise volume are continuous; a grid fine enough is too slow, a coarse one misses the plateau |
+| Smart Metering's log as labels | Its letters come from it, and most of its episodes are one-day blips or have minimum flow at zero |
+| Smart Metering's episodes in the review sample (pooled recall) | More review time for a relative recall; the time goes to Egeria's own alarms |
 
 ## Testing
 
@@ -278,6 +369,12 @@ final run (#20); the sweep logs the tune period.
   severity; the next day's own alarms come after them.
 - **Hand-built cases, metrics:** recall, delay quartiles, lead and water on a few labels with known
   answers; the bootstrap resamples meters, not labels.
+- **Hand-built cases, review:** group cuts on known severities and durations; every group gets at
+  least 5 alarms and the sample adds up to `size`; the same seed draws the same sample; a group with
+  every verdict a leak, one with none, and the ambiguous alarms counted both ways; the stratified
+  estimate on two groups of known size and precision.
+- **Hand-built cases, net value:** two groups with known precision and alarms with known severity
+  and letter dates give a known €; an alarm overlapping a reviewed one takes its verdict.
 - **Properties:** metrics of the test period do not change when tune-period alarms or labels change;
   a larger delay never raises recall before the letter.
 - **Real data (`real_data`):** the facts above reproduced from the code.
@@ -287,6 +384,6 @@ final run (#20); the sweep logs the tune period.
 | Question | Who |
 | --- | --- |
 | Did the supervisor mean excluding the unreported real leaks from the evaluation? Not adopted (selection bias unless the reviewed alarms are random); ask only if it matters | Maltoni |
-| Load limit for tuning: the budget on 95% of days (the defaults just miss it), or on the mean? | Marco |
 | Is 20 alarms a day the right budget once alarms come with charts, or should the budget be time (30 minutes)? | Aset |
+| The water tariff Aset loses (€/m³) and the real cost of a check | Aset |
 | How are the technicians' leak starts reconstructed (risk register: possible circularity with Smart Metering's thresholds)? | Aset |

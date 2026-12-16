@@ -357,14 +357,14 @@ gives it what it needs.
 
 ### Parameters
 
-Defaults, and the values to tune on the first two thirds (#19). Floors and `end_after` are fixed.
+Defaults, and the ranges searched on the first two thirds (#19, `evaluation.md`, *Tuning*). Floors and `end_after` are fixed.
 
 | Parameter | Default | Tuned over |
 | --- | --- | --- |
-| `window` | 60 eligible days (decision log, 2026-10-12) | 30, 60, 90 |
-| `k` | 3 | 2 to 4 |
-| `persistence` | 7 days | 5, 7, 14 |
-| `persistence_min`, `fast_volume_l` | 3 days, 2,000 l | 2 to 4 days, 1,000 to 3,000 l |
+| `window` | 60 eligible days (decision log, 2026-10-12) | 20 to 120 |
+| `k` | 3 | 3 to 5, continuous |
+| `persistence` | 7 days | 3 to 21 |
+| `persistence_min`, `fast_volume_l` | 3 days, 2,000 l | 2 to `persistence` − 1 days, 500 to 5,000 l |
 | `prior_days`, `profile_min_meters` | 7, 30 | fixed unless cold start is weak |
 
 ## Results
