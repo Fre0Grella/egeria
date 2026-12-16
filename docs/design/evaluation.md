@@ -1,10 +1,7 @@
 # Design: evaluation protocol
 
-Status: approved (2026-12-15); revised the same day (tuning by search on net value, Smart Metering
-comparison, six verdicts, first review before the search) and on 2026-12-16 (budget per 1,000
-meters, net value against replacing the current process, first session on both periods,
-interfaces for #17 and #18)
-Issue: #15 (to be implemented by #17, #18, #19, #20)
+Status: approved (2026-12-15, revised 2026-12-16); matching, metrics and review implemented
+(#18, `egeria.eval`); the harness (#17) next
 
 ## Goals and non-goals
 
@@ -90,8 +87,10 @@ All in `egeria.eval`, pure, on Polars frames; the backtest harness that wires th
 adapters and MLflow is in `egeria.app` (#17).
 
 ```python
+# eval/matching.py
 @dataclass(frozen=True)
 class Protocol:
+    history_start: date = date(2023, 1, 1)
     split: date = date(2025, 7, 1)        # first day of the test period
     history_end: date = date(2026, 9, 30)
     tolerance_days: int = 14              # an alarm this early before a leak's start still counts
@@ -101,41 +100,46 @@ class Protocol:
     check_eur: float = 1.0                # placeholder: from an estimated hourly wage
     negative_window: tuple[int, int] = (60, 14)  # days before / after a letter, for negatives
 
-def match(alarms: dy.DataFrame[Alarms], labels: dy.DataFrame[LabelCoverage],
-          protocol: Protocol) -> Matches
-def show(alarms: dy.DataFrame[Alarms], delay: int, protocol: Protocol) -> dy.DataFrame[ShownAlarms]
-def metrics(matches: Matches, shown: dy.DataFrame[ShownAlarms], meters_active: pl.DataFrame,
-            protocol: Protocol) -> dy.DataFrame[Metrics]       # point estimates
-def bootstrap(matches: Matches, shown: dy.DataFrame[ShownAlarms], meters_active: pl.DataFrame,
-              protocol: Protocol, resamples: int = 1000, seed: int = 0) -> dy.DataFrame[Intervals]
+def match(alarms: Alarms, labels: LabelCoverage, min_flow: pl.LazyFrame,
+          protocol: Protocol) -> Matches   # min_flow: meter_id, day, min_flow_l_h
+def show(alarms: Alarms, delay: int, meters_active: pl.DataFrame,
+         protocol: Protocol) -> ShownAlarms  # meters_active: day, meters
 
 class Matches(NamedTuple):
-    leaks: dy.DataFrame[LeakMatches]      # one row per label
-    alarms: dy.DataFrame[AlarmMatches]    # one row per alarm
+    leaks: LeakMatches                    # one row per label
+    alarms: AlarmMatches                  # one row per alarm
 
+# eval/metrics.py
+def metrics(matches: Matches, shown: ShownAlarms, meters_active: pl.DataFrame,
+            protocol: Protocol) -> Metrics   # point estimates, for the delay of `shown`
+def bootstrap(matches: Matches, shown: ShownAlarms, protocol: Protocol,
+              resamples: int = 1000, seed: int = 0) -> Intervals  # label metrics only
+
+# eval/review.py
 @dataclass(frozen=True)
-class GroupCuts:                          # fixed once, from the tune period (*Precision*)
+class GroupCuts:                          # frozen in data/labels_work/group_cuts.json
     severity_l_day: tuple[float, float]   # terciles
     duration_days: float                  # median
 
-def group_cuts(alarms: dy.DataFrame[AlarmMatches]) -> GroupCuts
-def review_sample(alarms: dy.DataFrame[AlarmMatches], cuts: GroupCuts,
-                  sizes: Mapping[Period, int], seed: int) -> dy.DataFrame[ReviewSample]
-def review_precision(alarms: dy.DataFrame[AlarmMatches], verdicts: dy.DataFrame[Verdicts],
-                     cuts: GroupCuts) -> dy.DataFrame[GroupPrecision]
-def estimate(alarms: dy.DataFrame[AlarmMatches], shown: dy.DataFrame[ShownAlarms],
-             precision: dy.DataFrame[GroupPrecision], protocol: Protocol) -> dy.DataFrame[Metrics]
-def smart_metering(episodes: pl.DataFrame, labels: dy.DataFrame[LabelCoverage],
-                   protocol: Protocol) -> dy.DataFrame[Metrics]
+def group_cuts(alarms: AlarmMatches, protocol: Protocol) -> GroupCuts
+def review_sample(alarms: AlarmMatches, cuts: GroupCuts, sizes: Mapping[str, int],
+                  seed: int, protocol: Protocol) -> ReviewSample
+def review_precision(alarms: AlarmMatches, verdicts: Verdicts, cuts: GroupCuts,
+                     protocol: Protocol) -> GroupPrecision
+def estimate(matches: Matches, shown: ShownAlarms, precision: GroupPrecision,
+             verdicts: Verdicts, cuts: GroupCuts, protocol: Protocol) -> Metrics
 ```
+
+Frames are `dy.DataFrame[...]` of the schema named. `estimate` refuses to run without a judged
+verdict (before the first session there is no precision). The Smart Metering comparison is #20's.
 
 | Schema | Columns |
 | --- | --- |
-| `ShownAlarms` | the `Alarms` columns, `seen_day` (Date: `raised_day` + delay, later when the budget is full), `rank` (Int32, by severity within the day it was raised) |
-| `LeakMatches` | the `LabelCoverage` columns, `period` (enum `tune`, `test`), `first_raised` (Date, null if missed), `alarms` (Int32, alarms matched to it) |
+| `ShownAlarms` | the `Alarms` columns, `delay` (Int8), `seen_day` (Date: `raised_day` + delay, later when the budget is full), `rank` (Int32, by severity within the day it was raised) |
+| `LeakMatches` | the `LabelCoverage` columns, `period` (enum `tune`, `test`), `alarms` (Int32: in its leak window, or a negative's window), `first_raised`, `first_start` (Date: the first alarm and its key, null if missed), `rate_l_day` (Float64: median min flow over the leak × 24) |
 | `AlarmMatches` | the `Alarms` columns, `period`, `category` (enum `LEAK`, `NO_LEAK`, `ANOMALOUS_CONSUMPTION`, `UNCERTAIN`, `LABELLED_METER`, `UNLABELLED_METER`), `label_kind` (the matched label's kind, null without one) |
-| `ReviewSample` | `meter_id`, `start` (the alarm's key), `period`, `group` (String), `group_size` (Int32: in its period), `draw` (Int32: order of the draw, so a session that ends early is still a random sample) |
-| `Verdicts` | `meter_id`, `start`, `verdict` (enum `HIDDEN_LEAK`, `CONSTANT_LEAK`, `TOO_SMALL`, `ANOMALOUS_CONSUMPTION`, `FALSE_ALARM`, `UNCERTAIN`: the review app's six buttons), `session` (Int8), `reviewed_on` (Date), `source` (the `LabelSource`) |
+| `ReviewSample` | `draw` (order of review, random across groups and periods, so a session that ends early is still a random sample), `meter_id`, `start` (the alarm's key), `period`, `group`, `group_size` (in its period) |
+| `Verdicts` | `meter_id`, `start`, `end` (the reviewed alarm's span, to lend its verdict to overlapping alarms of other runs), `session` (Int8), `verdict` (enum `HIDDEN_LEAK`, `CONSTANT_LEAK`, `TOO_SMALL`, `ANOMALOUS_CONSUMPTION`, `FALSE_ALARM`, `UNCERTAIN`: the review app's six buttons), `reviewed_on` (Date), `source` (the `LabelSource`), `note` |
 | `GroupPrecision` | `group`, `group_size` (Int32), `reviewed`, `leaks`, `too_small`, `not_leaks`, `uncertain` (Int32), `precision`, `low`, `high` (Float64: Wilson 95%) |
 | `Metrics` | `period`, `delay` (Int8), `metric` (String), `group` (String: a kind, a source or `all`), `value` (Float64), `n` (Int32: the count it is computed on) |
 | `Intervals` | the `Metrics` keys, `low`, `high` (Float64: the 2.5th and 97.5th percentiles of the resamples) |
@@ -215,7 +219,7 @@ Per period, per delay, per leak kind and per label source:
 | Recall | Leaks raised / leaks | Goal 2: never miss what the current process finds |
 | Detection delay | `seen_day` − `leak_start`, quartiles over raised leaks | Earlier is less water lost |
 | Before the letter | Raised leaks seen before `sent_on` / raised leaks with a letter; median lead in days | The phone call that replaces the letter |
-| Water before the letter | Σ `severity_l_day` × days from `seen_day` to `sent_on`, in m³; negative for a leak seen after its letter | What calling at the alarm saves or loses against today; a lower bound, as severity is |
+| Water against the letter | Σ leak rate × days from `seen_day` to `sent_on` (both capped at the leak's end), in m³; negative for a leak seen after its letter or missed | What calling at the alarm saves or loses against today; a lower bound |
 | Load | Alarms seen a day: mean, 95th percentile, max, days over budget; per 1,000 meters with data that day | The technician's time; per 1,000 meters so periods with different fleets compare |
 | Composition | Alarms by category | What the load is made of |
 | Precision, lower bound | `LEAK` alarms / alarms | What the labels alone can show |
@@ -225,6 +229,11 @@ Per period, per delay, per leak kind and per label source:
 | Precision, by review | Alarms that are leaks / alarms, estimated per group (*Precision*) | How much of the load is real leaks, the reported and the unreported |
 | Unreported leaks found | Estimated leak alarms outside every label, a day, and their water in m³ | What Egeria adds to what Aset already finds |
 | Net value | Water saved × `tariff_eur_m3` − alarms × `check_eur`, in € a day | The tuning objective (*Tuning*): one number Aset can read, which prices the load in |
+
+**Leak rate.** A labelled leak's water is priced at its median minimum flow over the leak × 24
+(`rate_l_day`): the continuous flow, a lower bound, the same whether the leak was raised or missed,
+so a missed leak, which has no alarm and no severity, is priced too. Unreported leaks have no label:
+their water uses the alarm's `severity_l_day`.
 
 `metrics` gives point estimates; `bootstrap` gives their 95% intervals on demand (the baseline,
 the plateau check, the final report), not in every trial of the search: 1,000 resamples of the
@@ -331,9 +340,9 @@ verdicts, and git version. Optuna joins MLflow in the `experiments` group.
 (Aset calls from Egeria's alarms instead of Smart Metering's log), so water is counted against the
 letter:
 
-- a labelled leak seen before its letter saves severity × days from `seen_day` to `sent_on`; seen
-  after it, the same product is negative: calling later than today wastes water;
-- a labelled leak Egeria misses loses severity × days from `sent_on` to `leak_end`, a lower bound
+- a labelled leak seen before its letter saves its rate (*Metrics*) × days from `seen_day` to
+  `sent_on`; seen after it, the same product is negative: calling later than today wastes water;
+- a labelled leak Egeria misses loses its rate × days from `sent_on` to `leak_end`, a lower bound
   (without a call it could have lasted longer);
 - a leak nobody wrote about saves severity × days from `seen_day` to the end of its episode (the end
   of history while open), weighted by its group's estimated precision;
