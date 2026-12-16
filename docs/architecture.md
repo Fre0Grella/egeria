@@ -128,7 +128,8 @@ version, publish to the alarm page.
 ## 7. Deployment
 
 - **Now:** Marco's PC. Data in the gitignored `data/` folder (`data/raw/` originals, `data/readings/`
-  monthly Parquet); MLflow local (SQLite), never on the VPS.
+  monthly Parquet); MLflow local in `data/mlflow/` (SQLite and artifacts: metrics come from Aset's
+  data), never on the VPS.
 - **Product (2027):** a VPS with Docker Compose (database, app serving the built UI, daily job on a
   timer), Caddy for HTTPS, images from GitHub Container Registry, nightly backups of the database and the
   raw files to separate storage.

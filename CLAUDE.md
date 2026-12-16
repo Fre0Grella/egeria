@@ -10,12 +10,14 @@ uv sync                      # install
 uv run pytest                # tests (real_data tests excluded)
 uv run pytest -m real_data   # tests on the private data, local only
 uv run ruff check . && uv run ruff format --check .
-uv run pyright               # strict
+uv run --group experiments pyright   # strict (the backtest module needs MLflow)
 uv run lint-imports          # layer contract
 uv run --group notebooks marimo run notebooks/data_quality.py    # data quality report (edit: marimo edit)
+uv run --group experiments mlflow ui --backend-store-uri sqlite:///data/mlflow/mlflow.db  # backtest runs
 ```
 
-All five checks run in CI on every PR and must pass.
+MLflow is opt-in (`experiments` group): `uv run --group experiments pytest` also runs its tests.
+All five checks run in CI (with the `experiments` group) on every PR and must pass.
 
 ## Architecture rules
 
