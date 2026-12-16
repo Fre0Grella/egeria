@@ -4,7 +4,8 @@ import pytest
 
 # MLflow is opt-in: `uv run --group experiments pytest` runs these, CI always does.
 mlflow = pytest.importorskip("mlflow")
-from egeria.app.backtest import content_hash, tracked_run  # noqa: E402
+from egeria.app.backtest import tracked_run  # noqa: E402
+from egeria.app.evaluation import content_hash  # noqa: E402
 
 
 def test_folder_hash_follows_content(tmp_path: Path) -> None:
