@@ -1,7 +1,7 @@
 # Design: evaluation protocol
 
 Status: approved (2026-12-15, revised 2026-12-16); matching, metrics and review implemented
-(#18, `egeria.eval`); the harness (#17) next
+(#18, `egeria.eval`) and the backtest harness (#17, `egeria.app.evaluation` and `backtest`)
 
 ## Goals and non-goals
 
@@ -25,8 +25,10 @@ the raise*); anomalous consumption without continuous flow, which is never an al
 
 ## Facts this design rests on
 
-Measured on 2026-11-19 with the band as implemented (`detector.md`, *Results*: 8,802 alarms on the
-whole history) and the final labels (`data/labels/`, `eval/labels.py`). The split date is
+Measured on 2026-11-19 with throwaway code, re-measured by the harness on 2026-12-16 and pinned in
+`tests/test_evaluation_real_data.py`: the band as implemented (`detector.md`, *Results*: 8,802
+alarms on the whole history) and the final labels (`data/labels/`, `eval/labels.py`). The harness
+reproduces the counts; three numbers moved, each noted below. The split date is
 2025-07-01 (*Split*); a label belongs to the period of its leak start, or of its letter without one.
 
 | Labels | Tune (to 2025-06) | Test (from 2025-07) |
@@ -46,24 +48,30 @@ uncertain rows), the test period mostly by Aset's technicians.
 | Hidden leaks raised | 266 of 293 (90.8%) | 255 of 284 (89.8%) |
 | Days from leak start to the alarm (25th / median / 75th) | 6 / 9 / 20 | 4 / 7 / 10 |
 | Days from leak start to the letter (median) | 36 | 28 |
-| Hidden leaks raised before their letter (of those with a letter) | 90.7% | 88.1% |
+| Hidden leaks seen before their letter (of those with a letter) | 90.3% | 87.7% |
 | Constant leaks raised | 119 of 142 (83.8%) | 129 of 172 (75.0%) |
-| New alarms a day (mean / 95th percentile / max; days over 20) | 4.8 / 11 / 32; 7 | 10.3 / 18 / 37; 11 |
+| New alarms a day (mean over every day / 95th percentile / max; days over budget) | 4.5 / 11 / 32; 67 | 10.3 / 18 / 37; 29 |
 | Meters with data a day (mean) | 9,029 (3,961 on the first day) | 17,826 |
-| New alarms a day per 1,000 meters (mean / 95th percentile) | 0.54 / 1.20 | 0.58 / 1.07 |
-| … projected to today's 18,000 meters | 9.7 / 21.5 | 10.5 / 19.3 |
+| New alarms a day per 1,000 meters (mean / 95th percentile) | 0.50 / 1.18 | 0.58 / 1.07 |
+| … projected to today's 18,000 meters | 9.0 / 21.2 | 10.5 / 19.2 |
 
 With data three days late, the same alarms are seen two days later: hidden leaks seen before their
-letter fall to 83.3% (tune) and 82.1% (test), and constant leaks from 48.3% and 60.3% to 32.2% and
+letter fall to 81.4% (tune) and 82.1% (test), and constant leaks from 45.8% and 60.3% to 29.7% and
 39.7% (their letter comes a median 4–5 days after the start).
+
+What moved on 2026-12-16: the tune mean of alarms a day (4.8 was averaged from day 61, when the
+first bands exist; now over every day); seen before the letter in the tune period (1–2 points
+lower: the budget of one alarm per 1,000 meters binds on 67 tune days, against 7 with a flat 20,
+and the queue adds delay; the test period is unchanged); and 14 / 24 alarms moved into `LEAK` from
+the other labelled categories (an alarm now falls in a leak by its raise day, as *Matching* says).
 
 **What the alarms are.** Of the 8,802 alarms, only those near a label can be judged:
 
 | Alarm raised | Tune | Test |
 | --- | --- | --- |
-| During a labelled leak (14 days before its start to its end) | 443 | 446 |
-| Near a letter labelled no leak / anomalous consumption / uncertain | 24 / 15 / 12 | 53 / 12 / 1 |
-| On a labelled meter, away from its labels | 875 | 796 |
+| During a labelled leak (14 days before its start to its end) | 457 | 470 |
+| Near a letter labelled no leak / anomalous consumption / uncertain | 24 / 15 / 9 | 53 / 12 / 1 |
+| On a labelled meter, away from its labels | 864 | 772 |
 | On a meter that never had a letter | 2,707 | 3,418 |
 
 About 90% of the alarms fall where no label says anything. The letters measure what the detector
@@ -382,8 +390,11 @@ against load.
 
 The detector runs once per configuration over the whole history (about a minute); matching and
 metrics run on the alarms (seconds). The detector input (readings to daily series, about two
-minutes, independent of every band parameter) is built once per data version and cached as Parquet
-in `data/`, named by the data hash; every run, every trial and the review app reload it. The
+minutes, independent of every band parameter) is built once per version and cached as Parquet in
+`data/cache/`, named by the hash of the readings and of the code that builds it (`core/` and the
+extraction adapter); every run, every trial and the review app reload it. A run is tagged with that
+version and logs its time and peak memory (the first whole-history run, building the cache: 128 s,
+8.0 GB; later runs from the cache: 47 s, 5.3 GB). The
 backtest harness (#17) takes the two dataclasses, runs the detector, computes `Metrics` for both
 delays and logs everything to the local MLflow. Runs score the tune period only; a run with
 `final=True` also scores the test period and is tagged `final` (#20).

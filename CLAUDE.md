@@ -13,6 +13,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run --group experiments pyright   # strict (the backtest module needs MLflow)
 uv run lint-imports          # layer contract
 uv run --group notebooks marimo run notebooks/data_quality.py    # data quality report (edit: marimo edit)
+uv run --group experiments python -m egeria.app.backtest   # one backtest run (--final: test period too)
 uv run --group experiments mlflow ui --backend-store-uri sqlite:///data/mlflow/mlflow.db  # backtest runs
 ```
 
