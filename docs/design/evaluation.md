@@ -1,7 +1,9 @@
 # Design: evaluation protocol
 
-Status: approved (2026-12-15); revised the same day: tuning by search on net value, Smart Metering
-comparison, six verdicts, first review before the search
+Status: approved (2026-12-15); revised the same day (tuning by search on net value, Smart Metering
+comparison, six verdicts, first review before the search) and on 2026-12-16 (budget per 1,000
+meters, net value against replacing the current process, first session on both periods,
+interfaces for #17 and #18)
 Issue: #15 (to be implemented by #17, #18, #19, #20)
 
 ## Goals and non-goals
@@ -94,7 +96,7 @@ class Protocol:
     history_end: date = date(2026, 9, 30)
     tolerance_days: int = 14              # an alarm this early before a leak's start still counts
     delays: tuple[int, ...] = (1, 3)      # days from a day to when its alarm is seen
-    budget: int = 20                      # alarms a technician can check in a day
+    budget_per_1000: float = 1.0          # alarms checked a day per 1,000 meters with data
     tariff_eur_m3: float = 3.0            # placeholder until Aset gives the real values
     check_eur: float = 1.0                # placeholder: from an estimated hourly wage
     negative_window: tuple[int, int] = (60, 14)  # days before / after a letter, for negatives
@@ -103,7 +105,9 @@ def match(alarms: dy.DataFrame[Alarms], labels: dy.DataFrame[LabelCoverage],
           protocol: Protocol) -> Matches
 def show(alarms: dy.DataFrame[Alarms], delay: int, protocol: Protocol) -> dy.DataFrame[ShownAlarms]
 def metrics(matches: Matches, shown: dy.DataFrame[ShownAlarms], meters_active: pl.DataFrame,
-            protocol: Protocol) -> dy.DataFrame[Metrics]
+            protocol: Protocol) -> dy.DataFrame[Metrics]       # point estimates
+def bootstrap(matches: Matches, shown: dy.DataFrame[ShownAlarms], meters_active: pl.DataFrame,
+              protocol: Protocol, resamples: int = 1000, seed: int = 0) -> dy.DataFrame[Intervals]
 
 class Matches(NamedTuple):
     leaks: dy.DataFrame[LeakMatches]      # one row per label
@@ -115,8 +119,8 @@ class GroupCuts:                          # fixed once, from the tune period (*P
     duration_days: float                  # median
 
 def group_cuts(alarms: dy.DataFrame[AlarmMatches]) -> GroupCuts
-def review_sample(alarms: dy.DataFrame[AlarmMatches], cuts: GroupCuts, size: int,
-                  seed: int) -> dy.DataFrame[ReviewSample]
+def review_sample(alarms: dy.DataFrame[AlarmMatches], cuts: GroupCuts,
+                  sizes: Mapping[Period, int], seed: int) -> dy.DataFrame[ReviewSample]
 def review_precision(alarms: dy.DataFrame[AlarmMatches], verdicts: dy.DataFrame[Verdicts],
                      cuts: GroupCuts) -> dy.DataFrame[GroupPrecision]
 def estimate(alarms: dy.DataFrame[AlarmMatches], shown: dy.DataFrame[ShownAlarms],
@@ -130,16 +134,22 @@ def smart_metering(episodes: pl.DataFrame, labels: dy.DataFrame[LabelCoverage],
 | `ShownAlarms` | the `Alarms` columns, `seen_day` (Date: `raised_day` + delay, later when the budget is full), `rank` (Int32, by severity within the day it was raised) |
 | `LeakMatches` | the `LabelCoverage` columns, `period` (enum `tune`, `test`), `first_raised` (Date, null if missed), `alarms` (Int32, alarms matched to it) |
 | `AlarmMatches` | the `Alarms` columns, `period`, `category` (enum `LEAK`, `NO_LEAK`, `ANOMALOUS_CONSUMPTION`, `UNCERTAIN`, `LABELLED_METER`, `UNLABELLED_METER`), `label_kind` (the matched label's kind, null without one) |
-| `ReviewSample` | `meter_id`, `start` (the alarm's key), `group` (String), `group_size` (Int32), `draw` (Int32: order of the draw, so a session that ends early is still a random sample) |
+| `ReviewSample` | `meter_id`, `start` (the alarm's key), `period`, `group` (String), `group_size` (Int32: in its period), `draw` (Int32: order of the draw, so a session that ends early is still a random sample) |
 | `Verdicts` | `meter_id`, `start`, `verdict` (enum `HIDDEN_LEAK`, `CONSTANT_LEAK`, `TOO_SMALL`, `ANOMALOUS_CONSUMPTION`, `FALSE_ALARM`, `UNCERTAIN`: the review app's six buttons), `session` (Int8), `reviewed_on` (Date), `source` (the `LabelSource`) |
 | `GroupPrecision` | `group`, `group_size` (Int32), `reviewed`, `leaks`, `too_small`, `not_leaks`, `uncertain` (Int32), `precision`, `low`, `high` (Float64: Wilson 95%) |
 | `Metrics` | `period`, `delay` (Int8), `metric` (String), `group` (String: a kind, a source or `all`), `value` (Float64), `n` (Int32: the count it is computed on) |
+| `Intervals` | the `Metrics` keys, `low`, `high` (Float64: the 2.5th and 97.5th percentiles of the resamples) |
 
 `Metrics` is long so that a run logs it to MLflow as it is and a report pivots it; every metric
 carries the count it rests on.
 
-The verdicts are data, not experiments: they live in `data/labels/verdicts.parquet`, written by the
-review app, and a run logs only the file's hash.
+The verdicts are data, not experiments: the review app writes them straight in the `Verdicts`
+schema (Italian buttons, English values) to `data/labels/verdicts.parquet`, and a run logs only
+the file's hash. `GroupCuts` are frozen in `data/labels_work/group_cuts.json`.
+
+A run is configured by two frozen dataclasses, the detector's own (`BandDetector`) and `Protocol`,
+logged to MLflow with `dataclasses.asdict`: configurations come from code (the baseline, Optuna's
+trials), never from files to parse, so Pydantic is not needed here.
 
 ## Design
 
@@ -149,7 +159,13 @@ Chronological, as fixed in the decision log (2026-10-12): the test period starts
 two thirds of the 1,369 days of history. A label belongs to the period of its leak start (of its
 letter when the start is unknown), an alarm to the period of its raise. The detector always runs
 over the whole history up to `as_of`, so test-period alarms are raised with bands built from the
-tune period, as they would be in production; only the parameters are chosen on the tune period.
+tune period, as they would be in production.
+
+**What saw which period.** The parameters (the search, *Tuning*) are chosen on the tune period
+only. The model's rule changes are not: the first review session samples both periods (Marco,
+2026-12-16: the test period is the most recent and closest to today, so its labels matter most for
+a good model). The thesis says so: the parameters were fitted on 2023-01 to 2025-06 and scored on
+2025-07 to 2026-09; the rule changes were informed by reviews of both periods.
 
 The two periods differ in more than time: the test period has twice the meters with data (9,029
 a day against 17,826, as meters were installed), twice the letters a day, and labels from the technicians instead of
@@ -168,11 +184,14 @@ approximation, stated as such.
 
 ### Budget
 
-At most `budget` alarms are seen a day. On a day with more, the alarms raised that day are ranked
-by `severity_l_day` and the overflow is seen on the next days, in rank order, before that day's new
-ones; the delay this adds counts in the detection delay. On the current band the budget binds on 7
-tune days and 11 test days (*Facts*). The budget is about new alarms; reminders of open episodes
-are the product's (`detector.md`, *After the raise*).
+A technician checks `budget_per_1000` alarms a day per 1,000 meters with data that day (about 18
+today), so the budget follows the fleet: a flat 20 a day would hardly bind in the tune period, when
+half today's meters had data, and the tune-period delays would be too optimistic. On a day with
+more alarms, the alarms raised that day are ranked by `severity_l_day` and the overflow is seen on
+the next days, in rank order, before that day's new ones; the delay this adds counts in the
+detection delay. The current band gives 1.20 (tune) and 1.07 (test) alarms per 1,000 meters on the
+95th-percentile day (*Facts*), so the queue binds on more than 5% of days. The budget is about new
+alarms; reminders of open episodes are the product's (`detector.md`, *After the raise*).
 
 ### Matching
 
@@ -196,7 +215,7 @@ Per period, per delay, per leak kind and per label source:
 | Recall | Leaks raised / leaks | Goal 2: never miss what the current process finds |
 | Detection delay | `seen_day` − `leak_start`, quartiles over raised leaks | Earlier is less water lost |
 | Before the letter | Raised leaks seen before `sent_on` / raised leaks with a letter; median lead in days | The phone call that replaces the letter |
-| Water before the letter | Σ `severity_l_day` × days from `seen_day` to `sent_on`, in m³ | What calling at the alarm could save; a lower bound, as severity is |
+| Water before the letter | Σ `severity_l_day` × days from `seen_day` to `sent_on`, in m³; negative for a leak seen after its letter | What calling at the alarm saves or loses against today; a lower bound, as severity is |
 | Load | Alarms seen a day: mean, 95th percentile, max, days over budget; per 1,000 meters with data that day | The technician's time; per 1,000 meters so periods with different fleets compare |
 | Composition | Alarms by category | What the load is made of |
 | Precision, lower bound | `LEAK` alarms / alarms | What the labels alone can show |
@@ -207,8 +226,10 @@ Per period, per delay, per leak kind and per label source:
 | Unreported leaks found | Estimated leak alarms outside every label, a day, and their water in m³ | What Egeria adds to what Aset already finds |
 | Net value | Water saved × `tariff_eur_m3` − alarms × `check_eur`, in € a day | The tuning objective (*Tuning*): one number Aset can read, which prices the load in |
 
-Recall and the shares carry a 95% interval from a bootstrap over meters (a meter with several
-labels is resampled whole). At about 290 hidden leaks per period the interval on recall is about
+`metrics` gives point estimates; `bootstrap` gives their 95% intervals on demand (the baseline,
+the plateau check, the final report), not in every trial of the search: 1,000 resamples of the
+meters with a fixed seed, a meter with several labels resampled whole, since its leaks share
+plumbing and data quality. At about 290 hidden leaks per period the interval on recall is about
 ±3.5 points: differences smaller than that between two configurations are not differences.
 
 **The current process** is the reference row of every table: by definition it raises every
@@ -235,9 +256,10 @@ log).
    frozen (`GroupCuts`), so the groups of the second session are the same as the first's. If the
    model stops raising on reasons other than minimum flow (`detector-ideas.md`, idea 1), the groups
    fall to 6.
-3. **Random sample per group**, reviewed by Marco with a technician (about 30 alarms an hour, so
-   about 100 alarms in a half-day session). At least 5 alarms per group; the rest is shared in
-   proportion to group size, with the minimum flow groups counted double. The sample is drawn with
+3. **Random sample per group and period**, reviewed by Marco with a technician (about 30 alarms an
+   hour). The first session draws 150: 90 from the tune period and 60 from the test period, at
+   least 5 per group in each; the rest of each period's share goes in proportion to group size,
+   with the minimum flow groups counted double. The sample is drawn with
    a fixed seed and in a random order (`draw`), so the alarms reviewed when a session ends early
    are still a random sample of each group. Verdicts are the review app's six: hidden leak,
    constant leak and too small are leaks; anomalous consumption and false alarm are not; uncertain
@@ -251,9 +273,10 @@ log).
    `LEAK` alarms it gives an estimate of the whole load: how many alarms a day are leaks, and how
    many of those leaks Aset never wrote about.
 
-**Two review sessions.** The first (half a day, tune period) finds systematic false alarms (water
-softeners, periodic machinery, night flow without minimum flow, a non-resident coming home) and
-decides the model changes. The second (half a day, test period) is the final estimate: a fresh
+**Two review sessions.** The first (both periods, *Split*) finds systematic false alarms (water
+softeners, periodic machinery, night flow without minimum flow, a non-resident coming home),
+learns what the technicians want, and decides the model changes. The second (test period) is the
+final estimate: a fresh
 random sample of the improved model's alarms, drawn once with a fixed seed after the tuning is
 closed, reviewed blind (without severity and reason). The first session's samples shaped the model,
 so they are not independent and stay out of the final estimate; their verdicts are reused as labels
@@ -304,12 +327,22 @@ search (TPE, about 150 trials, about a minute each, so a night) over
 Each trial is an MLflow run with its configuration, data hash, hash of the labels and the
 verdicts, and git version. Optuna joins MLflow in the `experiments` group.
 
-**Objective: net value in € a day.** Water saved by the estimated leak alarms (severity × days from
-`seen_day` to the letter, or to the end of the episode for a leak nobody wrote about) times
-`tariff_eur_m3`, minus the alarms seen times `check_eur`. Recall alone always prefers the lowest
+**Objective: net value in € a day.** Egeria is valued as a **replacement** of today's process
+(Aset calls from Egeria's alarms instead of Smart Metering's log), so water is counted against the
+letter:
+
+- a labelled leak seen before its letter saves severity × days from `seen_day` to `sent_on`; seen
+  after it, the same product is negative: calling later than today wastes water;
+- a labelled leak Egeria misses loses severity × days from `sent_on` to `leak_end`, a lower bound
+  (without a call it could have lasted longer);
+- a leak nobody wrote about saves severity × days from `seen_day` to the end of its episode (the end
+  of history while open), weighted by its group's estimated precision;
+- a leak with several alarms counts its water once, at the first; every alarm costs a check.
+
+The water times `tariff_eur_m3`, minus the alarms seen times `check_eur`, is the net value. Recall alone always prefers the lowest
 `k`; the net value prices the load in, so it picks the alarm count itself. The euros are
 placeholders until Aset gives the tariff it loses and the real cost of a check (Marco will ask).
-The load is reported for every trial against the `budget` of 20 a day, as a reference line, not a
+The load is reported for every trial against the budget (*Budget*), as a reference line, not a
 filter (Marco, 2026-12-15: find the best model first, then look at how many alarms it gives).
 
 **Choice: the plateau, not the peak.** Recall carries about ±3.5 points of noise, so neighbouring
@@ -323,8 +356,9 @@ against load.
 
 ### Order of work
 
-1. Stratified sample of the current band (k = 3) in the review app; `GroupCuts` frozen on it.
-2. First review session on the tune period, with the questions for Aset (budget, what is worth a
+1. Stratified sample of the current band (k = 3) in the review app, 90 tune and 60 test alarms;
+   `GroupCuts` frozen on the tune period's.
+2. First review session on both periods, with the questions for Aset (budget, what is worth a
    call, how leak starts are reconstructed). Its systematic false alarms decide the model changes
    (`detector-ideas.md`), each revising `detector.md` first. Meanwhile: matching and metrics (#18)
    and the backtest harness (#17).
@@ -338,10 +372,12 @@ against load.
 ### Running it
 
 The detector runs once per configuration over the whole history (about a minute); matching and
-metrics run on the alarms (seconds). The backtest harness (#17) reads a Pydantic configuration
-(detector parameters and `Protocol`), runs the detector, computes `Metrics` for both delays and
-both periods, and logs everything to the local MLflow. The test-period rows are logged only by the
-final run (#20); the search logs the tune period.
+metrics run on the alarms (seconds). The detector input (readings to daily series, about two
+minutes, independent of every band parameter) is built once per data version and cached as Parquet
+in `data/`, named by the data hash; every run, every trial and the review app reload it. The
+backtest harness (#17) takes the two dataclasses, runs the detector, computes `Metrics` for both
+delays and logs everything to the local MLflow. Runs score the tune period only; a run with
+`final=True` also scores the test period and is tagged `final` (#20).
 
 ## Alternatives considered
 
@@ -365,25 +401,31 @@ final run (#20); the search logs the tune period.
   on its end, after it; two alarms on one leak; a leak still open at the end of history; an alarm
   in a leak window and a no-leak window at once; labels that cannot be matched left out of every
   rate.
-- **Hand-built cases, budget:** 25 alarms on one day are seen 20 that day and 5 the next by
-  severity; the next day's own alarms come after them.
+- **Hand-built cases, budget:** with 20,000 meters with data, 25 alarms on one day are seen 20 that
+  day and 5 the next by severity; the next day's own alarms come after them; with 10,000 meters
+  the same day sees 10.
 - **Hand-built cases, metrics:** recall, delay quartiles, lead and water on a few labels with known
-  answers; the bootstrap resamples meters, not labels.
-- **Hand-built cases, review:** group cuts on known severities and durations; every group gets at
-  least 5 alarms and the sample adds up to `size`; the same seed draws the same sample; a group with
+  answers, a leak seen after its letter giving negative water; the bootstrap resamples meters, not
+  labels, and the same seed gives the same intervals.
+- **Hand-built cases, review:** group cuts on known severities and durations; every group of each
+  period gets at least 5 alarms and each period's sample adds up to its size; the same seed draws the same sample; a group with
   every verdict a leak, one with none, and the ambiguous alarms counted both ways; the stratified
   estimate on two groups of known size and precision.
 - **Hand-built cases, net value:** two groups with known precision and alarms with known severity
-  and letter dates give a known €; an alarm overlapping a reviewed one takes its verdict.
+  and letter dates give a known €; a missed labelled leak costs its water to `leak_end`; a leak
+  with two alarms counts its water once and two checks; an alarm overlapping a reviewed one takes
+  its verdict.
 - **Properties:** metrics of the test period do not change when tune-period alarms or labels change;
   a larger delay never raises recall before the letter.
-- **Real data (`real_data`):** the facts above reproduced from the code.
+- **Real data (`real_data`):** the code's exact counts pinned; where they differ from *Facts*
+  (measured 2026-11-19 with throwaway code, before interval flow was removed), the cause is found
+  and *Facts* is updated with the date.
 
 ## Open questions
 
 | Question | Who |
 | --- | --- |
 | Did the supervisor mean excluding the unreported real leaks from the evaluation? Not adopted (selection bias unless the reviewed alarms are random); ask only if it matters | Maltoni |
-| Is 20 alarms a day the right budget once alarms come with charts, or should the budget be time (30 minutes)? | Aset |
+| Is about one alarm a day per 1,000 meters the right budget once alarms come with charts, or should the budget be time (30 minutes)? | Aset |
 | The water tariff Aset loses (€/m³) and the real cost of a check | Aset |
 | How are the technicians' leak starts reconstructed (risk register: possible circularity with Smart Metering's thresholds)? | Aset |
