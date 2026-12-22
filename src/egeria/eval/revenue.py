@@ -21,6 +21,7 @@ DISCOUNT = 0.6  # on the base tariff; domestic customers (art. 4.1)
 MIN_HISTORY = 30  # days of the two previous years a reference needs
 TAIL_DAYS = 7  # last days of a leak that give its rate, if it goes on
 NIGHT_HOURS = 3
+QUIET_DAYS = 3  # days under the night rule that end its episode
 CLAIMS = (0.25, 0.5, 1.0)  # share of the entitled customers who ask for the refund
 PROMPT_DAYS = (30, 90)  # a repair later than this after the warning gets no refund
 
@@ -68,14 +69,14 @@ class Revenue(dy.Schema):
     eur = dy.Float64(nullable=True)  # null without a tariff for these customers
 
 
-def night_rule(inputs: pl.LazyFrame, litres: float, end_after: int = 3) -> dy.DataFrame[Warnings]:
-    """Smart Metering's rule: a night above `litres`; a new episode after `end_after` quiet days."""
+def night_rule(inputs: pl.LazyFrame, litres: float) -> dy.DataFrame[Warnings]:
+    """Smart Metering's rule: a night above `litres`; a new episode after `QUIET_DAYS` days."""
     gap = pl.col("start").diff().over("meter_id").dt.total_days()
     return Warnings.validate(
         inputs.filter(pl.col("night_l_h") * NIGHT_HOURS > litres)
         .select("meter_id", start="day")
         .sort("meter_id", "start")
-        .filter(gap.is_null() | (gap > end_after))
+        .filter(gap.is_null() | (gap > QUIET_DAYS))
         .with_columns(raised_day="start")
         .collect(),
         cast=True,
@@ -199,6 +200,43 @@ def _warned(
     )
 
 
+def _daily_excess(leaks: pl.LazyFrame, warned: pl.LazyFrame, series: pl.LazyFrame) -> pl.LazyFrame:
+    """Each leak's excess and bill per day; after its real end, at its last rate, for a later
+    warning."""
+    last = warned.group_by("id").agg(last=pl.max_horizontal("end", "new_end").max())
+    return (
+        leaks.join(last, on="id")
+        .with_columns(day=pl.date_ranges("start", "last"))
+        .explode("day")
+        .join(series, on=["meter_id", "day"], how="left")
+        .sort("id", "day")
+        .with_columns(excess=pl.col("consumption_l_day") - pl.col("reference"))
+        .with_columns(real=pl.when(pl.col("day") <= pl.col("end")).then("excess"))
+        .with_columns(
+            excess=pl.when(pl.col("day") <= pl.col("end"))
+            .then(pl.col("real").forward_fill().over("id"))
+            .otherwise(pl.col("real").drop_nulls().tail(TAIL_DAYS).mean().over("id"))
+            .fill_null(0.0),
+            bill=(pl.col("day") - pl.col("start")).dt.total_days() // BILL_DAYS,
+        )
+        .select("id", "day", "bill", "excess")
+    )
+
+
+def _crossing_day(leaks: pl.LazyFrame, days: pl.LazyFrame) -> pl.LazyFrame:
+    """The day a bill first reaches the threshold (`crossed`), for the leaks that get there."""
+    room = pl.col("reference") * (THRESHOLD - 1) * BILL_DAYS
+    return (
+        days.join(leaks.select("id", "end", "reference"), on="id")
+        .filter(pl.col("day") <= pl.col("end"))
+        .sort("id", "day")
+        .with_columns(sum=pl.col("excess").cum_sum().over("id", "bill"))
+        .filter(pl.col("sum") >= room, pl.col("sum") > 0)
+        .group_by("id")
+        .agg(crossed=pl.col("day").min())
+    )
+
+
 def revenue(
     labels: dy.DataFrame[LabelCoverage],
     systems: Mapping[str, pl.LazyFrame],
@@ -239,38 +277,8 @@ def revenue(
     leaks = with_reference(events, series).filter(pl.col("reference").is_not_null())
     warned = _warned(leaks, systems, protocol, delay).collect().lazy()
 
-    # The leak's daily excess; after its real end, at its last rate, for a later warning.
-    last = warned.group_by("id").agg(last=pl.max_horizontal("end", "new_end").max())
-    days = (
-        leaks.join(last, on="id")
-        .with_columns(day=pl.date_ranges("start", "last"))
-        .explode("day")
-        .join(series, on=["meter_id", "day"], how="left")
-        .sort("id", "day")
-        .with_columns(excess=pl.col("consumption_l_day") - pl.col("reference"))
-        .with_columns(real=pl.when(pl.col("day") <= pl.col("end")).then("excess"))
-        .with_columns(
-            excess=pl.when(pl.col("day") <= pl.col("end"))
-            .then(pl.col("real").forward_fill().over("id"))
-            .otherwise(pl.col("real").drop_nulls().tail(TAIL_DAYS).mean().over("id"))
-            .fill_null(0.0),
-            bill=(pl.col("day") - pl.col("start")).dt.total_days() // BILL_DAYS,
-        )
-        .select("id", "day", "bill", "excess")
-        .collect()
-        .lazy()
-    )
-
-    room = pl.col("reference") * (THRESHOLD - 1) * BILL_DAYS
-    crossed = (
-        days.join(leaks.select("id", "end", "reference"), on="id")
-        .filter(pl.col("day") <= pl.col("end"))
-        .sort("id", "day")
-        .with_columns(sum=pl.col("excess").cum_sum().over("id", "bill"))
-        .filter(pl.col("sum") >= room, pl.col("sum") > 0)
-        .group_by("id")
-        .agg(crossed=pl.col("day").min())
-    )
+    days = _daily_excess(leaks, warned, series).collect().lazy()
+    crossed = _crossing_day(leaks, days)
 
     bills = (
         warned.join(days, on="id")
