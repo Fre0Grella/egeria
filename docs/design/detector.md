@@ -1,6 +1,6 @@
 # Design: detector and baseline band
 
-Status: approved
+Status: approved, implemented; revised 2026-12-22 (daily consumption no longer raises alarms)
 Issue: #10 (to be implemented by #11, the interface; #12, #13, #14)
 
 ## Goals and non-goals
@@ -159,15 +159,17 @@ is the caller's business, as for the consumption series.
 | `BandScores` | `meter_id`, `day`; for each signal `consumption`, `night`, `min_flow`: `<signal>_mean`, `<signal>_upper` (Float64, null before the band exists), `<signal>_above` (bool) and `<signal>_use` (enum `IN_BAND`: entered the band, which a value above a band still mixed with the profile can do; `ABOVE`: above it, kept out; `HELD`: in an episode, or in a run still open at `as_of`, kept out; `GAP`: a spread day, never in the band; `MISSING`: null in the input; `PAUSE`: a neutral day, kept out), so that the values behind any band can be selected without replaying the walk; `continuous` (bool), `state` (enum `NEUTRAL`, `WITHIN`, `ABOVE`, `EPISODE`), `generic_profile` (bool: a value of the day was scored against a band mixed with the profile) |
 | `Alarms` | `meter_id`, `detector` (enum `band`; later models add to it), `start` (first day of the episode), `raised_day` (day whose data completed the rule), `end` (null while open at `as_of`), `reason` (main reason code), `reasons` (list of reason codes above at raise), `value`, `band_mean`, `band_upper` (Float64, of the main reason's signal, median over the days up to the raise), `days_above` (Int32), `severity_l_day` (Float64), `excess_l` (Float64, up to `end` or `as_of`), `generic_profile` (bool: some day of the run up to the raise was), `customer_type` (String, null if unknown) |
 
-Reason codes: `MIN_FLOW_ABOVE_BAND`, `NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`, `GAP_ABOVE_BAND`. Main reason: the first of them, in that order, that holds at the raise. The UI turns
+Reason codes: `MIN_FLOW_ABOVE_BAND`, `NIGHT_ABOVE_BAND`. Main reason: the first of them, in that order, that holds at the raise. The UI turns
 a code and its numbers into a sentence ("minimum flow 12 l/h for 9 days, usually 0–3").
 
 ## Design
 
 ### Signals
 
-The band runs on three signals per meter and day, each in a unit that does not depend on the
-length of the day:
+Each meter and day has three signals with a band, each in a unit that does not depend on the length of
+the day. **Only night and min flow raise alarms** and count in the loss (decision log, 2026-12-22).
+Consumption keeps its band in the scores, for the charts and to study it as a confirmation
+(`../detector-ideas.md`, idea 9), and tells a closed meter (*Neutral*):
 
 | Signal | Value | Not used (null) when |
 | --- | --- | --- |
@@ -191,12 +193,6 @@ before D (D itself never in its own band):
 - a value is **above** the band when it is above the upper edge. Only the upper side matters: a
   leak adds water.
 
-On a meter whose consumption is near zero the consumption floor is small against a drip: 1 l/h is
-24 l a day, above a band of 30 l a day, so a small continuous drip on such a meter alarms through
-consumption even when min flow stays inside its own floor. Those alarms carry a small severity and
-are left to the ranking; a minimum severity is a tuning option if the evaluation shows them taking
-the budget.
-
 A value is eligible when it is not null, is not a spread day (a gap is judged on its total, below,
 and never builds the band; agreed on #10, 2026-11-03), is not above its own band (unless the band
 is still mixed with the profile, *Cold start*), and its day is
@@ -208,29 +204,26 @@ that follows soon after hides inside the widened band (*Facts*: 414 hidden leaks
 band keeps the last 60 normal values instead of emptying.
 
 **Gaps.** A spread gap is one measurement: its mean (the total over its days, divided evenly) is
-compared with the consumption band once, on its last day, and counts as one day for the
-persistence. Min flow and night are usually missing on that day too (the whole packet is missing),
-and reading them on the day after, from the packet that closes the gap, would look ahead; so a gap
-whose last day is above the band without a continuity reading is neutral (below). A leak across a
-gap is then neither extended nor broken by it: its run goes on after the gap.
+compared with the consumption band once, on its last day. Min flow and night are usually missing
+too (the whole packet is missing), so its days are neutral (below): a leak across a gap is neither
+extended nor broken by it, and its run goes on after the gap.
 
 ### Days, runs and episodes
 
 Each meter-day is one of four states:
 
-- **Neutral**: no value on any signal, a whole day of zero consumption (meter closed, house
-  empty, holidays), or a value above its band with neither a min flow nor a night reading
-  (continuity unknown, so a leak cannot be told from use). It neither extends nor breaks a run or
+- **Neutral**: neither a min flow nor a night reading (nothing to tell a leak from use), or a whole
+  day of zero consumption (meter closed, house empty, holidays). It neither extends nor breaks a run or
   an episode, and its values stay out of the bands (`PAUSE`).
-- **Above**: continuous flow and at least one signal above its band. **Continuous flow** means min
+- **Above**: continuous flow, and night or min flow above its band. **Continuous flow** means min
   flow above zero; on a day without a min flow reading (and on every day of the 2,381 meters
   without one), night flow above zero, a weaker proxy since any use between 02:00 and 05:00 counts.
   Irrigation is the main case: it is not a continuous flow (the system stops between cycles), so
   min flow tells it from a leak, but it usually runs at night, so on night flow alone it looks
   like one. It repeats at about the same volume every day, a pattern a later model could match;
   the baseline does not.
-- **Within**: anything else with data: no signal above the band, or a signal above with the
-  minimum flow at zero (consumption, not a leak).
+- **Within**: anything else: neither signal above the band, or night above with the minimum flow at
+  zero (use, not a leak).
 - **Episode**: an above or within day inside an open episode.
 
 A **run** is a sequence of above days not broken by a within day. Its days are held back from
@@ -261,7 +254,7 @@ that Aset does not want flagged.
 ### Severity
 
 `severity_l_day` estimates the water lost per day at the raise: the largest excess over the band
-upper edge among the signals above, as litres per day (min flow and night × 24, consumption as it is),
+upper edge of night and min flow, as litres per day (× 24),
 median over the days up to the raise. The daily value, summed over the run, is what the volume rule
 of persistence reads. Min flow is the floor of a leak's flow, and the excess is over the upper edge,
 not the mean, so the estimate is a lower bound of the loss. `excess_l` adds the same estimate over
@@ -291,7 +284,7 @@ episodes still hold theirs back. Without this exception a meter whose normal sit
 profile never learns it: a steady 4 l/h of min flow is above a profile edge of 3 l/h every day, so
 none of its values enters, n stays at 0 and the meter stays on the profile for good. Measured on
 the whole history with the exception off: 2,748 of 10,184 alarms on a mixed band, 1,627 of them on
-meters more than 90 days old, 1,023 on 134 meters. With it: 932 of 8,802, 234 on meters older than
+meters more than 90 days old, 1,023 on 134 meters. With it (2026-11-18): 932 of 8,802, 234 on meters older than
 90 days, 2 meters with 5 or more. A meter with a constant flow from its first day raises one alarm,
 a constant leak by Aset's own definition, which stays open while the flow lasts.
 
@@ -369,20 +362,32 @@ Defaults, and the ranges searched on the first two thirds (#19, `evaluation.md`,
 
 ## Results
 
-Measured on 2026-11-18 on the whole extraction (`tests/test_band_real_data.py`): 16,072,956
-meter-days, the band with cold start in 54–58 s with a peak of 5.1 GB for the process (the input
+Measured on 2026-12-22 on the whole extraction (`tests/test_band_real_data.py`): 16,072,956
+meter-days; time as measured on 2026-11-18, the band with cold start in 54–58 s with a peak of 5.1 GB for the process (the input
 frame included; 37–43 s without cold start, whose profile is a median per type each day).
 
 | Result | Value |
 | --- | --- |
-| Days by state | 12,952,900 within, 2,466,084 neutral, 306,145 above, 347,827 in an episode |
-| Alarms | 8,802, 501 still open on 2026-09-30, 932 on a band mixed with the profile |
-| Alarms a day, by year (2023 has bands only after its first 60 days) | 3.9 / 5.5 / 8.6 / 10.6 |
-| Main reason | min flow 4,694, night 3,283, consumption 825 |
-| Days above at the raise (25th / median / 75th percentile) | 3 / 5 / 7 |
-| Severity at the raise, l a day (25th / median / 75th / 90th) | 119 / 349 / 900 / 2,742 |
+| Days by state | 11,404,248 within, 4,090,982 neutral, 249,790 above, 327,936 in an episode |
+| Alarms | 7,447, 525 still open on 2026-09-30, 985 on a band mixed with the profile |
+| Alarms a day, by year, over every day (2023 has bands only after its first 60) | 2.2 / 4.3 / 7.3 / 8.8 |
+| Main reason | min flow 4,545, night 2,902 |
+| Days above at the raise (25th / median / 75th percentile) | 3 / 7 / 7 |
+| Severity at the raise, l a day (25th / median / 75th / 90th) | 88 / 242 / 727 / 2,139 |
 
-Against the final labels (`data/labels/`), episodes starting after the first 75 days of history,
+**Without consumption (2026-12-22).** The same labels, matched as in `evaluation.md`, data known the next
+day, both periods:
+
+| Variant | Alarms | Hidden leaks raised (of 577) | Constant leaks raised (of 314) | New alarms a day since 2025-12 (mean / max; days over 20) |
+| --- | --- | --- | --- | --- |
+| Three signals | 8,802 | 521 | 248 | 10.4 / 37; 7 of 304 |
+| **Night and min flow only** | **7,447** | **521** | **251** | **8.8 / 24; 3 of 304** |
+
+The price is slow ramps. On a synthetic meter at zero, a leak growing 0.5 l/h a day raises on day 13
+instead of 9, 0.2 on day 24 instead of 14, and 0.1 never instead of day 23: the band follows it. The
+labelled leaks do not show the loss, but nobody would have labelled a leak that slow.
+
+Against the final labels on 2026-11-18, with three signals (`data/labels/`), episodes starting after the first 75 days of history,
 an alarm counted when raised between 14 days before the start and the repair:
 
 | Variant | Hidden leaks raised (of 571) | Median days from start | Before the letter | Constant leaks raised (of 312) | Alarms |
@@ -401,6 +406,7 @@ log of `../architecture.md`.
 
 | Alternative | Why not |
 | --- | --- |
+| Raising on daily consumption too (until 2026-12-22) | 15% more alarms for the same 521 hidden leaks (*Results*) |
 | A band on daily consumption only | In the first week of a hidden leak consumption is above 3σ in 35% of episodes, the night interval in 54%, and min flow is above zero on 98% of episode days |
 | Continuous flow alone (min flow above zero for a week) | Blind on meters that always have some flow (788), on leaks starting on top of a flow (22%) and on meters without min flow (2,381); the band with a floor contains it |
 | An alarm per day above the band | A leak of 60 days would be 60 alarms; the budget is about new cases |
@@ -427,11 +433,11 @@ log of `../architecture.md`.
   stays frozen during the episode; a one-day spike, and a small run of `persistence − 1` days, raise
   nothing and stay out of the band while the within days around them enter it; a run losing
   `fast_volume_l` in `persistence_min` days raises on that day, one losing it in 2 days waits for
-  day `persistence_min`; on a near-zero consumer (σ = 0) a min flow of 2 l/h stays inside the min
-  flow band but raises through consumption (48 l a day against an upper edge of 30), and 5 l/h
-  raises through both; consumption above the band with min flow at zero raises nothing; zero-consumption days in the
-  middle of an episode keep it open; `end_after` within days end it; a leak during a 5-day gap is one
-  above day; step and flagged days leave consumption out but not min flow; clock-change days give the
+  day `persistence_min`; on a near-zero consumer (σ = 0) a min flow of 2 l/h stays inside its band and
+  raises nothing though consumption is above its own, and 5 l/h raises; consumption above the band
+  with min flow at zero raises nothing; zero-consumption days in the
+  middle of an episode keep it open; `end_after` within days end it; a 5-day gap
+  in a leak neither extends nor breaks its run; step and flagged days leave consumption out but not min flow; clock-change days give the
   same signal values as 24-hour days for the same flow.
 - **Synthetic, cold start:** a new meter starts on the population profile of its type with
   `generic_profile`, the weights move as `n / (n + 7)`, and the flag switches off at `window`

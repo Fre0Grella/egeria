@@ -88,12 +88,12 @@ def test_a_step_in_min_flow_raises_after_persistence_from_the_step() -> None:
     assert result.alarms.height == 1
     assert (alarm["start"], alarm["raised_day"], alarm["end"]) == (day(30), day(36), None)
     assert alarm["reason"] == "MIN_FLOW_ABOVE_BAND"
-    assert alarm["reasons"] == ["MIN_FLOW_ABOVE_BAND", "NIGHT_ABOVE_BAND", "CONSUMPTION_ABOVE_BAND"]
+    assert alarm["reasons"] == ["MIN_FLOW_ABOVE_BAND", "NIGHT_ABOVE_BAND"]
     assert (alarm["value"], alarm["band_mean"], alarm["band_upper"]) == (10.0, 0.0, 3.0)
     assert alarm["days_above"] == 7
-    # Consumption 440 against an upper edge of about 235: the largest excess, 205-210 l a day.
-    assert 200 < alarm["severity_l_day"] < 215
-    assert alarm["excess_l"] == pytest.approx(15 * alarm["severity_l_day"], rel=0.02)
+    # 10 l/h against an upper edge of 3 l/h; the larger consumption excess does not count.
+    assert alarm["severity_l_day"] == pytest.approx(7 * 24)
+    assert alarm["excess_l"] == pytest.approx(15 * 7 * 24)
 
 
 def test_a_large_loss_raises_at_persistence_min() -> None:
@@ -111,12 +111,13 @@ def test_a_loss_reached_on_the_first_day_still_waits_for_persistence_min() -> No
 
 
 def test_a_slow_ramp_raises_once_and_the_band_stays_frozen() -> None:
+    # The default window: a band over a few days follows a ramp this slow.
     ramp = [(BASE_L_DAY + i * 12.0, i * 0.5, i * 0.5) for i in range(1, 31)]
-    result = detect(normal(30) + ramp)
+    result = detect(normal(60) + ramp, detector=BandDetector())
 
     assert result.alarms.height == 1
     # Min flow crosses its upper edge of 3 l/h at 3.5 l/h, the ramp's 7th day.
-    assert result.alarms["start"].item() <= day(36)
+    assert result.alarms["start"].item() == day(66)
     in_episode = result.scores.filter(pl.col("state") == "EPISODE")
     # The ramp's first steps stay within the band and enter it (the slow-ramp blind spot); from the
     # raise on, nothing enters.
@@ -152,12 +153,15 @@ def test_a_short_run_is_a_blip_whose_values_within_their_band_enter_it() -> None
     assert set(blip["consumption_use"].to_list()) == {"IN_BAND"}
 
 
-def test_a_near_zero_consumer_alarms_on_a_drip_through_consumption() -> None:
+def test_consumption_above_its_band_raises_nothing_even_with_continuous_flow() -> None:
     quiet: list[Day] = [(5.0, 0.0, 0.0)] * 30
     drip = detect(quiet + [(5.0 + 48, 2.0, 2.0)] * 10)  # 2 l/h: within the min flow floor
     larger = detect(quiet + [(5.0 + 120, 5.0, 5.0)] * 10)
 
-    assert drip.alarms["reasons"].to_list() == [["CONSUMPTION_ABOVE_BAND"]]
+    assert drip.alarms.is_empty()
+    assert set(drip.scores.filter(pl.col("day") >= day(30))["consumption_above"].to_list()) == {
+        True
+    }
     assert larger.alarms["reason"].to_list() == ["MIN_FLOW_ABOVE_BAND"]
 
 

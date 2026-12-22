@@ -1,7 +1,7 @@
 """The band on the whole 2026-10-15 extraction: one run, time and peak memory recorded.
 
 Counts change when Smart Metering's regenerated extraction or a new supply register arrives. Pinned
-on 2026-11-18 with cold start (docs/design/detector.md, Results).
+on 2026-12-22, without consumption as an alarm signal (docs/design/detector.md, Results).
 """
 
 import time
@@ -32,15 +32,14 @@ def test_whole_history(readings_dir: Path) -> None:
         print(alarms.group_by(pl.col("raised_day").dt.year()).len().sort("raised_day"))
     assert scores.height == inputs.height == 16_072_956
     assert dict(scores.group_by(pl.col("state").cast(pl.String)).len().rows()) == {
-        "NEUTRAL": 2_466_084,
-        "WITHIN": 12_952_900,
-        "ABOVE": 306_145,
-        "EPISODE": 347_827,
+        "NEUTRAL": 4_090_982,
+        "WITHIN": 11_404_248,
+        "ABOVE": 249_790,
+        "EPISODE": 327_936,
     }
-    assert (alarms.height, alarms["end"].null_count()) == (8_802, 501)
+    assert (alarms.height, alarms["end"].null_count()) == (7_447, 525)
     assert dict(alarms.group_by(pl.col("reason").cast(pl.String)).len().rows()) == {
-        "MIN_FLOW_ABOVE_BAND": 4_694,
-        "NIGHT_ABOVE_BAND": 3_283,
-        "CONSUMPTION_ABOVE_BAND": 825,
+        "MIN_FLOW_ABOVE_BAND": 4_545,
+        "NIGHT_ABOVE_BAND": 2_902,
     }
-    assert alarms["generic_profile"].sum() == 932
+    assert alarms["generic_profile"].sum() == 985

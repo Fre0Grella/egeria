@@ -26,7 +26,8 @@ anomaly log (`data/raw/smartMeteringLog/`, 2026-11-20).
 1. **Raise leak alarms on min flow only.** A day above the band on night flow or consumption
    alone, with min flow within its band or at zero, is anomalous consumption, not a leak (decision
    log 2026-11-17, `leak-needs-continuous-flow`). Today such days still make a run and raise
-   (`NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`: 4,108 of the 8,802 alarms). Either drop them or
+   (`NIGHT_ABOVE_BAND`, `CONSUMPTION_ABOVE_BAND`: 4,108 of the 8,802 alarms). *Consumption dropped on 2026-12-22 (`design/detector.md`); night alone
+   still raises.* Either drop them or
    send them to a separate anomalous-consumption list, if Aset wants one.
 2. **Estimate the loss from the normal mean, not from the upper limit.** Today the excess of a day
    is `max over signals of (value − upper) × 24` (L/h signals) or `(value − upper)` (consumption).
@@ -77,6 +78,11 @@ anomaly log (`data/raw/smartMeteringLog/`, 2026-11-20).
      leave the 1 l/h days alone but remove only 65 alarms (8,737), for the same 527 leaks.
    - Ask Smart Metering or the meter maker how the meter computes its min flow and why so many
      large meters report exactly 7 l/h.
+9. **Daily consumption as a confirmation (Marco, 2026-12-22).** In hidden leaks night flow and daily
+   consumption often follow the min flow's growth, which looks exponential. Consumption no longer raises
+   alarms, but its band is still in the scores: check on the labels whether the three growing together
+   tells hidden leaks from the rest, then use it to rank alarms, not to raise them. It may also win
+   back the slow ramps lost with the consumption signal.
 
 ## Not to forget
 
