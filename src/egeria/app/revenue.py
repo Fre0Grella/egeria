@@ -27,7 +27,12 @@ def load_tariff(path: Path) -> Tariff | None:
     if not path.is_file():
         return None
     fields = json.loads(path.read_text(encoding="utf-8"))
-    return Tariff(**fields | {"bands": tuple((limit, eur) for limit, eur in fields["bands"])})
+    bands = tuple((limit, eur) for limit, eur in fields["bands"])
+    limits = [limit for limit, _ in bands]
+    # water above the last limit would be priced at zero
+    if not limits or limits != sorted(set(limits)) or limits[-1] < 1e9:
+        raise ValueError(f"{path}: band limits must ascend and end at 1e9, got {limits}")
+    return Tariff(**fields | {"bands": bands})
 
 
 def main() -> None:

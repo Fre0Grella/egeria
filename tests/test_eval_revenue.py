@@ -1,10 +1,13 @@
+import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import dataframely as dy
 import polars as pl
 import pytest
 from eval_cases import D0, day, label, labels
 
+from egeria.app.revenue import load_tariff
 from egeria.core.detector import DetectorInput
 from egeria.eval.matching import Protocol
 from egeria.eval.revenue import (
@@ -78,6 +81,17 @@ def test_water_is_priced_band_by_band() -> None:
     tariff = Tariff(bands=((36.5, 1.0), (1e9, 2.0)), base=1.0, sewer=0.0)  # 9 m³ in a 90-day bill
     bill = pl.DataFrame({"total": [10.0]})
     assert bill.select(bill_eur(pl.lit(0.0), tariff)).item() == pytest.approx(9 * 1 + 1 * 2)
+
+
+def test_a_tariff_without_its_last_band_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "tariff.json"
+    prices = {"base": 1.0, "sewer": 1.0}
+    path.write_text(json.dumps(prices | {"bands": [[50, 0.8], [1e9, 2.0]]}))
+    assert load_tariff(path) == Tariff(bands=((50, 0.8), (1e9, 2.0)), base=1.0, sewer=1.0)
+    for bands in ([], [[50, 0.8], [100, 1.5]], [[100, 1.5], [50, 0.8], [1e9, 2.0]]):
+        path.write_text(json.dumps(prices | {"bands": bands}))
+        with pytest.raises(ValueError, match="band limits"):
+            load_tariff(path)
 
 
 def test_an_earlier_warning_drops_the_last_days() -> None:
