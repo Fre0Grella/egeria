@@ -138,6 +138,9 @@ Amounts are net of VAT, which is not Aset's revenue.
   a letter counts from the day it is sent. If the customer is told 3 days after the alarm, the share
   informed in time is 83% instead of 86%; after 8 days it is 71%.
 - Bills are assumed to open on the leak's first day, and one claim covers all the bills of a leak.
+- A leak Egeria misses (21 of 271) ends as today, at the repair that followed the letter. Without the
+  letter it would have gone on, probably grown, and Egeria might have raised it later: the history
+  cannot tell. Its volume, billed and refunded, is therefore a lower bound.
 - Volumes of non-residents hang on single leaks: one, seen four months after its letter, adds
   4,400 m³ to Egeria's side.
 - Leaks nobody wrote about have no label: their effect is not in the balance.
