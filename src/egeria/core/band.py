@@ -27,8 +27,7 @@ from egeria.core.detector import (
 METER = "meter_id"
 SIGNALS = ("consumption", "night", "min_flow")
 CONSUMPTION, NIGHT, MIN_FLOW = range(3)
-# Excess over the band as litres per day: consumption is l/day, night and min flow l/h.
-TO_L_DAY = np.array([1.0, 24.0, 24.0])
+LEAK_SIGNALS = [NIGHT, MIN_FLOW]  # l/h; consumption has a band in the scores but raises nothing
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -121,7 +120,8 @@ def _prepare(inputs: dy.DataFrame[DetectorInput], as_of: date) -> pl.DataFrame:
     """Rows up to as_of in walk order (day, then meter), with what the walk reads per row.
 
     A spread gap is one measurement: its mean is compared with the consumption band on the gap's
-    last day only. Continuity is known from min flow, or from night flow without it.
+    last day only. Continuity is read from min flow, or from night flow without it; a day without
+    either says nothing about a leak and is neutral.
     """
     k = pl.col("spread_days")
     spread = k.fill_null(1) > 1
@@ -152,11 +152,7 @@ def _prepare(inputs: dy.DataFrame[DetectorInput], as_of: date) -> pl.DataFrame:
         )
         .with_columns(
             neutral=(pl.col("consumption_l_day") == 0).fill_null(False)
-            | (
-                pl.col("consumption").is_null()
-                & pl.col("night_l_h").is_null()
-                & pl.col("min_flow_l_h").is_null()
-            ),
+            | (night.is_null() & flow.is_null()),
             meter=pl.col(METER).rank("dense").cast(pl.Int64) - 1,
         )
         .sort("day", METER)
@@ -169,7 +165,6 @@ def _prepare(inputs: dy.DataFrame[DetectorInput], as_of: date) -> pl.DataFrame:
             pl.col("night_l_h").alias("night"),
             pl.col("min_flow_l_h").alias("min_flow"),
             "spread",
-            pl.col("continuous").is_not_null().alias("known"),
             pl.col("continuous").fill_null(False),
             "neutral",
         )
@@ -241,7 +236,6 @@ class _Walk:
         self.x = np.stack([rows[s].cast(pl.Float64).fill_null(np.nan).to_numpy() for s in SIGNALS])
         self.spread = rows["spread"].to_numpy()
         self.continuous = rows["continuous"].to_numpy()
-        self.known = rows["known"].to_numpy()
         self.neutral = rows["neutral"].to_numpy()
         n_rows, n_meters = rows.height, int(self.meter.max()) + 1 if rows.height else 0
         floors = np.array(
@@ -257,7 +251,7 @@ class _Walk:
         self.state = np.zeros(n_rows, dtype=np.uint8)
         self.entered = np.zeros((3, n_rows), dtype=np.bool_)
         self.mixed = np.zeros((3, n_rows), dtype=np.bool_)  # scored against a mixed band
-        self.generic = np.zeros(n_rows, dtype=np.bool_)  # some value scored against a mixed band
+        self.generic = np.zeros(n_rows, dtype=np.bool_)  # night or min flow scored on a mixed band
 
         # Per meter.
         cap = max(params.persistence, params.end_after)
@@ -373,16 +367,13 @@ class _Walk:
             mean, upper, mixed = self._band(s, meters, profile)
             v = self.x[s, rows]
             self.mixed[s, rows] = mixed
-            generic |= mixed & ~np.isnan(v)
             above = v > upper  # False on NaN: no value or no band
             self.mean[s, rows], self.upper[s, rows], self.above[s, rows] = mean, upper, above
-            excess = np.maximum(excess, np.where(above, (v - upper) * TO_L_DAY[s], 0.0))
-        any_above = self.above[:, rows].any(axis=0)
-        # Above the band without a min flow or night reading: a leak cannot be told from use, so
-        # the day neither extends nor breaks a run (no lookahead to the day that closes a gap).
-        unknown = any_above & ~self.known[rows]
-        neutral = self.neutral[rows] | unknown
-        self.neutral[rows] = neutral
+            if s in LEAK_SIGNALS:
+                generic |= mixed & ~np.isnan(v)
+                excess = np.maximum(excess, np.where(above, (v - upper) * 24, 0.0))
+        neutral = self.neutral[rows]
+        any_above = self.above[np.ix_(LEAK_SIGNALS, rows)].any(axis=0)
         is_above = ~neutral & self.continuous[rows] & any_above
         is_within = ~neutral & ~is_above
         excess = np.where(is_above, excess, 0.0)
@@ -444,17 +435,9 @@ class _Walk:
     def _raise(self, meters: Ints, rows: Ints) -> None:
         """Open an episode for each meter, from its run's pending rows; `rows` is the raise day."""
         pending, filled = self._pending_rows(meters)
-        reasons = np.stack(
-            [
-                self.above[MIN_FLOW, rows],
-                self.above[NIGHT, rows],
-                self.above[CONSUMPTION, rows] & ~self.spread[rows],
-                self.above[CONSUMPTION, rows] & self.spread[rows],
-            ],
-            axis=1,
-        )
+        reasons = np.stack([self.above[MIN_FLOW, rows], self.above[NIGHT, rows]], axis=1)
         main = reasons.argmax(axis=1)  # first reason in code order
-        signal = np.array([MIN_FLOW, NIGHT, CONSUMPTION, CONSUMPTION])[main]
+        signal = np.array([MIN_FLOW, NIGHT])[main]
 
         def run_median(values: Floats) -> Floats:
             masked = np.where(filled & ~np.isnan(values), values, np.nan)
@@ -523,8 +506,7 @@ class _Walk:
             return Alarms.create_empty()
         ids = rows.select("meter", METER).unique("meter").sort("meter")[METER]
         reasons = np.concatenate(self.alarm_reasons)
-        codes = [ReasonCode.MIN_FLOW_ABOVE_BAND, ReasonCode.NIGHT_ABOVE_BAND,
-                 ReasonCode.CONSUMPTION_ABOVE_BAND, ReasonCode.GAP_ABOVE_BAND]  # fmt: skip
+        codes = [ReasonCode.MIN_FLOW_ABOVE_BAND, ReasonCode.NIGHT_ABOVE_BAND]
 
         def day(values: Ints) -> pl.Expr:
             number = pl.lit(pl.Series(values))

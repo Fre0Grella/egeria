@@ -1,6 +1,6 @@
 # Design: evaluation protocol
 
-Status: approved (2026-12-15, revised 2026-12-16); matching, metrics and review implemented
+Status: approved (2026-12-15, revised 2026-12-16 and 2026-12-22: billed revenue replaces water saved); matching, metrics and review implemented
 (#18, `egeria.eval`) and the backtest harness (#17, `egeria.app.evaluation` and `backtest`)
 
 ## Goals and non-goals
@@ -25,8 +25,8 @@ the raise*); anomalous consumption without continuous flow, which is never an al
 
 ## Facts this design rests on
 
-Measured on 2026-11-19 with throwaway code, re-measured by the harness on 2026-12-16 and pinned in
-`tests/test_evaluation_real_data.py`: the band as implemented (`detector.md`, *Results*: 8,802
+Measured on 2026-11-19 with throwaway code, re-measured by the harness on 2026-12-22 and pinned in
+`tests/test_evaluation_real_data.py`: the band as implemented (`detector.md`, *Results*: 7,447
 alarms on the whole history) and the final labels (`data/labels/`, `eval/labels.py`). The harness
 reproduces the counts; three numbers moved, each noted below. The split date is
 2025-07-01 (*Split*); a label belongs to the period of its leak start, or of its letter without one.
@@ -45,46 +45,43 @@ uncertain rows), the test period mostly by Aset's technicians.
 
 | Band, data known the next day | Tune | Test |
 | --- | --- | --- |
-| Hidden leaks raised | 266 of 293 (90.8%) | 255 of 284 (89.8%) |
-| Days from leak start to the alarm (25th / median / 75th) | 6 / 9 / 20 | 4 / 7 / 10 |
+| Hidden leaks raised | 270 of 293 (92.2%) | 251 of 284 (88.4%) |
+| Days from leak start to the alarm (25th / median / 75th) | 6 / 9 / 15 | 4 / 7 / 10 |
 | Days from leak start to the letter (median) | 36 | 28 |
-| Hidden leaks seen before their letter (of those with a letter) | 90.3% | 87.7% |
-| Constant leaks raised | 119 of 142 (83.8%) | 129 of 172 (75.0%) |
-| New alarms a day (mean over every day / 95th percentile / max; days over budget) | 4.5 / 11 / 32; 67 | 10.3 / 18 / 37; 29 |
+| Hidden leaks seen before their letter (of those with a letter) | 92.0% | 86.7% |
+| Constant leaks raised | 119 of 142 (83.8%) | 132 of 172 (76.7%) |
+| New alarms a day (mean over every day / 95th percentile / max; days over budget) | 3.7 / 9 / 15; 26 | 8.8 / 15 / 24; 8 |
 | Meters with data a day (mean) | 9,029 (3,961 on the first day) | 17,826 |
-| New alarms a day per 1,000 meters (mean / 95th percentile) | 0.50 / 1.18 | 0.58 / 1.07 |
-| … projected to today's 18,000 meters | 9.0 / 21.2 | 10.5 / 19.2 |
+| New alarms a day per 1,000 meters (mean / 95th percentile) | 0.42 / 1.00 | 0.50 / 0.89 |
+| … projected to today's 18,000 meters | 7.5 / 17.9 | 8.9 / 15.9 |
 
 With data three days late, the same alarms are seen two days later: hidden leaks seen before their
-letter fall to 81.4% (tune) and 82.1% (test), and constant leaks from 45.8% and 60.3% to 29.7% and
-39.7% (their letter comes a median 4–5 days after the start).
+letter fall to 85.1% (tune) and 81.9% (test), and constant leaks from 47.5% and 59.7% to 31.4% and
+37.2% (their letter comes a median 4–5 days after the start).
 
-What moved on 2026-12-16: the tune mean of alarms a day (4.8 was averaged from day 61, when the
-first bands exist; now over every day); seen before the letter in the tune period (1–2 points
-lower: the budget of one alarm per 1,000 meters binds on 67 tune days, against 7 with a flat 20,
-and the queue adds delay; the test period is unchanged); and 14 / 24 alarms moved into `LEAK` from
-the other labelled categories (an alarm now falls in a leak by its raise day, as *Matching* says).
+What moved on 2026-12-22: daily consumption no longer raises alarms (`detector.md`, *Results*). There
+are 15% fewer alarms, 4 more hidden leaks raised in the tune period and 4 fewer in the test period.
 
-**What the alarms are.** Of the 8,802 alarms, only those near a label can be judged:
+**What the alarms are.** Of the 7,447 alarms, only those near a label can be judged:
 
 | Alarm raised | Tune | Test |
 | --- | --- | --- |
-| During a labelled leak (14 days before its start to its end) | 457 | 470 |
-| Near a letter labelled no leak / anomalous consumption / uncertain | 24 / 15 / 9 | 53 / 12 / 1 |
-| On a labelled meter, away from its labels | 864 | 772 |
-| On a meter that never had a letter | 2,707 | 3,418 |
+| During a labelled leak (14 days before its start to its end) | 414 | 445 |
+| Near a letter labelled no leak / anomalous consumption / uncertain | 16 / 14 / 5 | 44 / 11 / 1 |
+| On a labelled meter, away from its labels | 722 | 619 |
+| On a meter that never had a letter | 2,246 | 2,910 |
 
 About 90% of the alarms fall where no label says anything. The letters measure what the detector
 catches of what Aset found; they cannot say how many of the other alarms are real leaks the
 current process missed and how many are false. Hence the review sample (*Precision*).
 
-**Matching tolerance.** A label's start is read from a chart and can be a few days late. Hidden
+**Matching tolerance** (measured on 2026-12-16, with three signals)**.** A label's start is read from a chart and can be a few days late. Hidden
 leaks raised, tune / test, by how early before the labelled start an alarm still counts: 261 / 247
 at 0 days, 264 / 249 at 7, 266 / 255 at 14, 269 / 260 at 30, 272 / 273 at 60. From 30 days on the
 gain comes from alarms raised well before the start, which are more likely earlier, separate
 episodes on the same meter.
 
-**Labelled negatives.** Alarms raised from 60 days before to 14 days after a letter: 74% of hidden
+**Labelled negatives** (same date)**.** Alarms raised from 60 days before to 14 days after a letter: 74% of hidden
 leak letters, 80% of constant leak letters, 34% of no leak letters, 27% of anomalous consumption
 letters. A letter labelled no leak was sent because Smart Metering saw something; a third of them
 also get an alarm from the band.
@@ -201,8 +198,8 @@ today), so the budget follows the fleet: a flat 20 a day would hardly bind in th
 half today's meters had data, and the tune-period delays would be too optimistic. On a day with
 more alarms, the alarms raised that day are ranked by `severity_l_day` and the overflow is seen on
 the next days, in rank order, before that day's new ones; the delay this adds counts in the
-detection delay. The current band gives 1.20 (tune) and 1.07 (test) alarms per 1,000 meters on the
-95th-percentile day (*Facts*), so the queue binds on more than 5% of days. The budget is about new
+detection delay. The current band gives 1.00 (tune) and 0.89 (test) alarms per 1,000 meters on the
+95th-percentile day (*Facts*), so the queue binds on fewer than 5% of days. The budget is about new
 alarms; reminders of open episodes are the product's (`detector.md`, *After the raise*).
 
 ### Matching
@@ -227,7 +224,9 @@ Per period, per delay, per leak kind and per label source:
 | Recall | Leaks raised / leaks | Goal 2: never miss what the current process finds |
 | Detection delay | `seen_day` − `leak_start`, quartiles over raised leaks | Earlier is less water lost |
 | Before the letter | Raised leaks seen before `sent_on` / raised leaks with a letter; median lead in days | The phone call that replaces the letter |
-| Water against the letter | Σ leak rate × days from `seen_day` to `sent_on` (both capped at the leak's end), in m³; negative for a leak seen after its letter or missed | What calling at the alarm saves or loses against today; a lower bound |
+| Water against the letter | Σ leak rate × days from `seen_day` to `sent_on` (both capped at the leak's end), in m³; negative for a leak seen after its letter or missed | How much sooner the leak stops, in water. For Aset it is billed water, so not a gain in € (`revenue.md`) |
+| Informed on time | Leaks whose customer is told at least 3 days before the bill reaches twice the reference / leaks that reach it (`revenue.md`) | The duty to warn |
+| Billed revenue | The year's bills with Egeria's warnings − with the letters', in €, after refunds (`revenue.md`) | The CTO's target |
 | Load | Alarms seen a day: mean, 95th percentile, max, days over budget; per 1,000 meters with data that day | The technician's time; per 1,000 meters so periods with different fleets compare |
 | Composition | Alarms by category | What the load is made of |
 | Precision, lower bound | `LEAK` alarms / alarms | What the labels alone can show |
@@ -236,7 +235,7 @@ Per period, per delay, per leak kind and per label source:
 | Misses | The list of missed leaks, with their source | Read by hand, not averaged |
 | Precision, by review | Alarms that are leaks / alarms, estimated per group (*Precision*) | How much of the load is real leaks, the reported and the unreported |
 | Unreported leaks found | Estimated leak alarms outside every label, a day, and their water in m³ | What Egeria adds to what Aset already finds |
-| Net value | Water saved × `tariff_eur_m3` − alarms × `check_eur`, in € a day | The tuning objective (*Tuning*): one number Aset can read, which prices the load in |
+| Net value (retired 2026-12-22) | Water saved × `tariff_eur_m3` − alarms × `check_eur`, in € a day | Still computed by `estimate`; it counts billed water as a gain, so nothing is chosen on it. It leaves the code with #19 |
 
 **Leak rate.** A labelled leak's water is priced at its median minimum flow over the leak × 24
 (`rate_l_day`): the continuous flow, a lower bound, the same whether the leak was raised or missed,
@@ -284,8 +283,7 @@ log).
 4. **Estimate:** precision per group with a Wilson 95% interval; the whole load's precision is the
    stratified estimate (each group weighted by its size), with its interval from the per-group
    variances, reported next to the lower bound. Too small is a real leak, but not one worth a call:
-   precision is given with and without it, and in the net value its small water makes it count for
-   little on its own. Uncertain alarms are left out of the estimate but counted per group, and
+   precision is given with and without it. Uncertain alarms are left out of the estimate but counted per group, and
    precision is given twice, with all of them as leaks and all as not leaks. Combined with the
    `LEAK` alarms it gives an estimate of the whole load: how many alarms a day are leaks, and how
    many of those leaks Aset never wrote about.
@@ -344,32 +342,25 @@ search (TPE, about 150 trials, about a minute each, so a night) over
 Each trial is an MLflow run with its configuration, data hash, hash of the labels and the
 verdicts, and git version. Optuna joins MLflow in the `experiments` group.
 
-**Objective: net value in € a day.** Egeria is valued as a **replacement** of today's process
-(Aset calls from Egeria's alarms instead of Smart Metering's log), so water is counted against the
-letter:
+**Objective: billed revenue, within the duty to warn and the technician's load** (decision log,
+2026-12-22). Revenue is measured as in [`revenue.md`](revenue.md), on the labelled leaks. Among the
+trials:
 
-- a labelled leak seen before its letter saves its rate (*Metrics*) × days from `seen_day` to
-  `sent_on`; seen after it, the same product is negative: calling later than today wastes water;
-- a labelled leak Egeria misses loses its rate × days from `sent_on` to `leak_end`, a lower bound
-  (without a call it could have lasted longer);
-- a leak nobody wrote about saves severity × days from `seen_day` to the end of its episode (the end
-  of history while open), weighted by its group's estimated precision;
-- a leak with several alarms counts its water once, at the first; every alarm costs a check.
+1. **Duty.** Keep those whose *informed on time* share is within the bootstrap interval of the best
+   trial's, and whose hidden-leak recall is not below the default's by more than its interval.
+2. **Load.** Keep those with at most 10 new alarms a day on average and more than 20 on at most 5% of
+   days, at today's 18,000 meters (0.56 and 1.11 per 1,000 meters). The 10 and the 20 were agreed
+   with the technician; the 5% is our reading of "rarely".
+3. **Revenue.** Of the rest, prefer the highest balance.
 
-The water times `tariff_eur_m3`, minus the alarms seen times `check_eur`, is the net value. Recall alone always prefers the lowest
-`k`; the net value prices the load in, so it picks the alarm count itself. The euros are
-placeholders until Aset gives the tariff it loses and the real cost of a check (Marco will ask).
-The load is reported for every trial against the budget (*Budget*), as a reference line, not a
-filter (Marco, 2026-12-15: find the best model first, then look at how many alarms it gives).
+The order matters: the duty comes first, because revenue alone rewards late warnings. Without a
+tariff step 3 uses m³ (billed less, refunded less) and is only reported.
 
 **Choice: the plateau, not the peak.** Recall carries about ±3.5 points of noise, so neighbouring
-trials that differ by less are the same. The chosen configuration is the centre of the region
-whose net value is within the bootstrap interval of the best, read from a sensitivity plot (net
-value against each parameter); hidden-leak recall must not fall below the default's by more than
-its interval. The choice and the reason are recorded in `detector.md`.
-
-Before the first session there is no precision to estimate, so a search then only maps recall
-against load.
+trials that differ by less are the same. The chosen configuration is the centre of the region that
+passes 1 and 2 and whose balance is within the bootstrap interval of the best, read from a
+sensitivity plot (each measure against each parameter). The choice and the reason are recorded in
+`detector.md`.
 
 ### Order of work
 
@@ -410,7 +401,8 @@ delays and logs everything to the local MLflow. Runs score the tune period only;
 | Random or per-meter split | Sees the future (decision log, 2026-10-12) |
 | Tuning on both delays, or on the best case | A choice that holds only with timely data would fail on late days |
 | F1 or recall to tune on | F1 needs a precision the labels cannot give; recall alone always prefers the lowest `k` |
-| Load as a hard limit on tuning | It would choose for Aset before seeing what the extra alarms are worth; the net value prices them, and the load is reported |
+| Net value in € of water saved (the objective until 2026-12-22) | Aset bills that water: saving it lowers revenue |
+| Billed revenue without constraints | Its best detector warns nobody |
 | A grid over the parameters | `k` and the fast-raise volume are continuous; a grid fine enough is too slow, a coarse one misses the plateau |
 | Smart Metering's log as labels | Its letters come from it, and most of its episodes are one-day blips or have minimum flow at zero |
 | Smart Metering's episodes in the review sample (pooled recall) | More review time for a relative recall; the time goes to Egeria's own alarms |
@@ -431,10 +423,7 @@ delays and logs everything to the local MLflow. Runs score the tune period only;
   period gets at least 5 alarms and each period's sample adds up to its size; the same seed draws the same sample; a group with
   every verdict a leak, one with none, and the ambiguous alarms counted both ways; the stratified
   estimate on two groups of known size and precision.
-- **Hand-built cases, net value:** two groups with known precision and alarms with known severity
-  and letter dates give a known €; a missed labelled leak costs its water to `leak_end`; a leak
-  with two alarms counts its water once and two checks; an alarm overlapping a reviewed one takes
-  its verdict.
+- **Hand-built cases, revenue:** in `revenue.md`.
 - **Properties:** metrics of the test period do not change when tune-period alarms or labels change;
   a larger delay never raises recall before the letter.
 - **Real data (`real_data`):** the code's exact counts pinned; where they differ from *Facts*
@@ -447,5 +436,5 @@ delays and logs everything to the local MLflow. Runs score the tune period only;
 | --- | --- |
 | Did the supervisor mean excluding the unreported real leaks from the evaluation? Not adopted (selection bias unless the reviewed alarms are random); ask only if it matters | Maltoni |
 | Is about one alarm a day per 1,000 meters the right budget once alarms come with charts, or should the budget be time (30 minutes)? | Aset |
-| The water tariff Aset loses (€/m³) and the real cost of a check | Aset |
+| The resident tariff (€/m³) and the yearly refunds for hidden leaks | A bill (Marco); Aset |
 | How are the technicians' leak starts reconstructed (risk register: possible circularity with Smart Metering's thresholds)? | Aset |
