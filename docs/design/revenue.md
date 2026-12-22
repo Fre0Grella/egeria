@@ -1,6 +1,7 @@
 # Design: revenue study
 
-Status: approved (2026-12-22)
+Status: approved (2026-12-22); calculation implemented (`egeria.eval.revenue`, `egeria.app.revenue`),
+amounts in € wait for the tariff
 Issue: #20
 
 ## Goals and non-goals
@@ -43,14 +44,15 @@ regulation uses the customer type's mean for new contracts).
 | `HEADING` | It will reach it later in the billing period at the leak's current rate | Alarm, ranked by days left |
 | `STABLE` | Neither | Separate list; Aset decides what to do with it |
 
+**The group must be checked again every day while an alarm is open** (not built yet; the study groups each
+alarm on its raise day only). Of the 182 hidden leaks of the tune period that Egeria raises and that
+reach twice the reference, 69 are `STABLE` on the raise day and get there a median 47 days later: a
+separate list read once would lose them.
+
 **Deadline: the customer is informed at least 3 days before the bill reaches twice the reference**
 (Marco, 2026-12-22). The 3 days absorb a small delay in the warning. An alarm is never held back
 until the deadline. How long the customer then takes to repair is not Aset's responsibility: to get
 the refund the customer must look for the leak and repair it promptly (AATO 1 regulation, art. 3.2).
-
-First check, on the tune period's hidden leaks that reach twice the reference (214 of 283, with a
-90-day bill assumed to open when the leak starts): Egeria raises at least 3 days before in 82% of all
-of them, the letter in 53% of those with a letter. From letter to repair the median is 17 days.
 
 The load limit agreed with the technician applies to the first two: about 10 alarms a day, rarely
 more than 20.
@@ -68,7 +70,8 @@ more than 20.
 1. **Shift.** A warning `d` days before the letter ends the leak `d` days earlier: the customer is
    assumed to react as fast as to the letter. A later warning is the same with the sign reversed.
 2. **Volume.** Drop the excess (consumption − reference) of the last `d` days of the leak. For a later
-   warning, add `d` days at the leak's last rate.
+   warning, add `d` days at the leak's last rate. A missed leak ends as today: not warning is never
+   credited as revenue.
 3. **Rebill.** Price the billing period with and without those days: normal tariff if the period
    stays under twice the reference; otherwise a mix of refunded and normal price, weighted by the
    share of customers who claim. A customer who repairs more than `prompt_days` after the warning gets
@@ -94,8 +97,27 @@ leaks (398 of 607) but 40% of their volume, because condominiums and businesses 
 
 ### Output
 
-One table per system: alarms a day, leaks found, share informed by the deadline, median days before the letter, m³ no longer billed,
-refunds avoided (€), balance (€ a year) per scenario.
+One table per system: alarms a day, leaks found, share informed by the deadline, median days
+before the letter, m³ no longer billed, m³ no longer refunded, balance (€ a year) per scenario.
+
+Run it with `uv run python -m egeria.app.revenue`; the tariff goes in `data/clean/tariff.json`.
+
+## Results (tune period, 2026-12-22)
+
+Hidden leaks with a letter and an end (271), data known the next day, 90-day bills:
+
+| System | Alarms a day | Found | Informed 3 days before (of 196 that cross) |
+| --- | --- | --- | --- |
+| Letters (today) | – | 271 | 109 (56%) |
+| Night > 200 L | 22.3 | 190 | 95 (48%) |
+| Night > 133 L | 34.9 | 241 | 122 (62%) |
+| Night > 100 L | 50.3 | 265 | 147 (75%) |
+| **Egeria** | **4.5** | 247 | **164 (84%)** |
+
+Egeria against the letters, resident customers, hidden leaks: 2,306 m³ a year less billed. If every
+entitled customer claims, 3,170 m³ a year less refunded (repairs within 90 days) or 1,973 (within 30).
+With 90 days the refunds avoided exceed the water no longer billed, because some bills stay under the
+threshold and are paid in full.
 
 ## Inputs
 
@@ -111,6 +133,10 @@ Amounts are net of VAT, which is not Aset's revenue.
 ## Limits
 
 - The letters come from a night rule, so the labels favour rules 2 and 3 on leaks found.
+- The load budget and its queue are not applied: every alarm is seen the day after it is raised.
+- Bills are assumed to open on the leak's first day, and one claim covers all the bills of a leak.
+- Volumes of non-residents hang on single leaks: one, seen four months after its letter, adds
+  4,400 m³ to Egeria's side.
 - Leaks nobody wrote about have no label: their effect is not in the balance.
 - Eligibility is an upper bound: it does not see whether the leak was really hidden (buried, not
   visible) or whether the customer claimed in time.
