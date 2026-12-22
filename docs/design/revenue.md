@@ -45,8 +45,8 @@ regulation uses the customer type's mean for new contracts).
 | `STABLE` | Neither | Separate list; Aset decides what to do with it |
 
 **The group must be checked again every day while an alarm is open** (not built yet; the study groups each
-alarm on its raise day only). Of the 182 hidden leaks of the tune period that Egeria raises and that
-reach twice the reference, 69 are `STABLE` on the raise day and get there a median 47 days later: a
+alarm on its raise day only). Of the 186 hidden leaks of the tune period that Egeria raises and that
+reach twice the reference, 82 are `STABLE` on the raise day and get there a median 48 days later: a
 separate list read once would lose them.
 
 **Deadline: the customer is informed at least 3 days before the bill reaches twice the reference**
@@ -112,10 +112,10 @@ Hidden leaks with a letter and an end (271), data known the next day, 90-day bil
 | Night > 200 L | 22.3 | 190 | 95 (48%) |
 | Night > 133 L | 34.9 | 241 | 122 (62%) |
 | Night > 100 L | 50.3 | 265 | 147 (75%) |
-| **Egeria** | **4.5** | 247 | **164 (84%)** |
+| **Egeria** | **3.7** | 250 | **168 (86%)** |
 
-Egeria against the letters, resident customers, hidden leaks: 2,306 m³ a year less billed. If every
-entitled customer claims, 3,170 m³ a year less refunded (repairs within 90 days) or 1,973 (within 30).
+Egeria against the letters, resident customers, hidden leaks: 2,541 m³ a year less billed. If every
+entitled customer claims, 3,389 m³ a year less refunded (repairs within 90 days) or 2,167 (within 30).
 With 90 days the refunds avoided exceed the water no longer billed, because some bills stay under the
 threshold and are paid in full.
 
@@ -146,7 +146,7 @@ Amounts are net of VAT, which is not Aset's revenue.
 | Alternative | Why not |
 | --- | --- |
 | Revenue alone as the detector's objective | Its best detector warns nobody |
-| Water saved × tariff as a gain (`evaluation.md`, net value) | For Aset that water is billed: the sign is wrong for revenue. `evaluation.md` changes once this doc is approved |
+| Water saved × tariff as a gain (`evaluation.md`, net value) | For Aset that water is billed: the sign is wrong for revenue (changed on 2026-12-22) |
 | Leak rate × days (`evaluation.md`) for the volume | Hidden leaks grow, so the last days weigh more than the median day |
 | The resident tariff for every customer | Businesses and non-residents pay differently; the total would look precise and be wrong |
 
