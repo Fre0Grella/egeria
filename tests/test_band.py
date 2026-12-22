@@ -428,6 +428,15 @@ def test_a_leak_on_a_new_meter_raises_with_the_generic_profile_flag() -> None:
     assert result.alarms.filter(pl.col("meter_id") != "new").is_empty()
 
 
+def test_a_short_history_of_consumption_alone_does_not_set_the_generic_flag() -> None:
+    no_consumption: list[Day] = [(None, 0.0, 0.0)] * W
+    data, types = population(no_consumption + leak(10, 10.0), "A")
+    result = detect(data, detector=COLD, types=types)
+
+    alarm = result.alarms.filter(pl.col("meter_id") == "new").row(0, named=True)
+    assert not alarm["generic_profile"]
+
+
 def test_a_new_meter_far_from_its_profile_still_learns_its_own_band() -> None:
     # A steady 4 l/h, above the profile's edge of 3 l/h, with min flow at zero every fifth day:
     # runs of 4 days that break. While its band is mixed, their values enter it anyway.

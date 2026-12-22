@@ -42,4 +42,4 @@ def test_whole_history(readings_dir: Path) -> None:
         "MIN_FLOW_ABOVE_BAND": 4_545,
         "NIGHT_ABOVE_BAND": 2_902,
     }
-    assert alarms["generic_profile"].sum() == 985
+    assert alarms["generic_profile"].sum() == 958

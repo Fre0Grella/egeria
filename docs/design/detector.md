@@ -265,8 +265,8 @@ the episode's days. Ranking by lost litres puts large losses first, the other pr
 A meter with n < `window` values in the band of a signal uses a mix of its own band and a
 **population profile**: μ = w · μ_own + (1 − w) · μ_pop, σ² = w · σ²_own + (1 − w) · σ²_pop, with
 w = n / (n + `prior_days`), so the meter's own values weigh as much as the profile after 7. From
-n = `window` on the band is the meter's own alone. `generic_profile` marks a day on which a value
-was scored against a mixed band, and an alarm whose run had such a day.
+n = `window` on the band is the meter's own alone. `generic_profile` marks a day on which a night
+or min flow value was scored against a mixed band, and an alarm whose run had such a day.
 
 The profile on day D, per signal and **customer type** (*tipologia di utenza*, from Aset's meter
 register), is the median of μ and the median of σ over the meters of that type whose band is full
@@ -369,7 +369,7 @@ frame included; 37–43 s without cold start, whose profile is a median per type
 | Result | Value |
 | --- | --- |
 | Days by state | 11,404,248 within, 4,090,982 neutral, 249,790 above, 327,936 in an episode |
-| Alarms | 7,447, 525 still open on 2026-09-30, 985 on a band mixed with the profile |
+| Alarms | 7,447, 525 still open on 2026-09-30, 958 on a band mixed with the profile |
 | Alarms a day, by year, over every day (2023 has bands only after its first 60) | 2.2 / 4.3 / 7.3 / 8.8 |
 | Main reason | min flow 4,545, night 2,902 |
 | Days above at the raise (25th / median / 75th percentile) | 3 / 7 / 7 |

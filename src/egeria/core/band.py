@@ -251,7 +251,7 @@ class _Walk:
         self.state = np.zeros(n_rows, dtype=np.uint8)
         self.entered = np.zeros((3, n_rows), dtype=np.bool_)
         self.mixed = np.zeros((3, n_rows), dtype=np.bool_)  # scored against a mixed band
-        self.generic = np.zeros(n_rows, dtype=np.bool_)  # some value scored against a mixed band
+        self.generic = np.zeros(n_rows, dtype=np.bool_)  # night or min flow scored on a mixed band
 
         # Per meter.
         cap = max(params.persistence, params.end_after)
@@ -367,10 +367,10 @@ class _Walk:
             mean, upper, mixed = self._band(s, meters, profile)
             v = self.x[s, rows]
             self.mixed[s, rows] = mixed
-            generic |= mixed & ~np.isnan(v)
             above = v > upper  # False on NaN: no value or no band
             self.mean[s, rows], self.upper[s, rows], self.above[s, rows] = mean, upper, above
             if s in LEAK_SIGNALS:
+                generic |= mixed & ~np.isnan(v)
                 excess = np.maximum(excess, np.where(above, (v - upper) * 24, 0.0))
         neutral = self.neutral[rows]
         any_above = self.above[np.ix_(LEAK_SIGNALS, rows)].any(axis=0)
