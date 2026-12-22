@@ -186,7 +186,8 @@ def _warned(
         for name, warnings in systems.items()
     ]
     seen = pl.max_horizontal("seen", "start")
-    earlier = pl.min_horizontal("sent_on", "end") - pl.min_horizontal(seen, "end")
+    sent = pl.max_horizontal("sent_on", "start")
+    earlier = pl.min_horizontal(sent, "end") - pl.min_horizontal(seen, "end")
     return (
         pl.concat([letter, *found])
         .join(leaks, on="id")

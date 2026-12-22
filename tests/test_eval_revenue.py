@@ -125,6 +125,12 @@ def test_a_missed_leak_earns_nothing() -> None:
     assert (of("new")["found"], of("new")["billed_m3"]) == (0, 0)
 
 
+def test_a_letter_before_the_start_leaves_the_real_end() -> None:
+    # 8 m³ of excess: two more days would reach the 9 m³ threshold and refund today's bill.
+    of = scored(series(dict.fromkeys(range(8), 1000.0)), raised=200, sent=-2, end=7)
+    assert (of("new")["billed_m3"], of("new")["refunded_m3"]) == (0, 0)
+
+
 def test_back_under_the_threshold_the_rest_is_paid_in_full() -> None:
     # 1,000 l a day: 21 m³ of excess with the letter, 9 m³ is the threshold; warned on day 1, 8 m³.
     of = scored(series(dict.fromkeys(range(21), 1000.0)), raised=0, sent=14, end=20)
