@@ -134,6 +134,9 @@ Amounts are net of VAT, which is not Aset's revenue.
 
 - The letters come from a night rule, so the labels favour rules 2 and 3 on leaks found.
 - The load budget and its queue are not applied: every alarm is seen the day after it is raised.
+- Egeria's customer is assumed to be called on that same day, because Aset plans to move to direct calls;
+  a letter counts from the day it is sent. If the customer is told 3 days after the alarm, the share
+  informed in time is 83% instead of 86%; after 8 days it is 71%.
 - Bills are assumed to open on the leak's first day, and one claim covers all the bills of a leak.
 - Volumes of non-residents hang on single leaks: one, seen four months after its letter, adds
   4,400 m³ to Egeria's side.
